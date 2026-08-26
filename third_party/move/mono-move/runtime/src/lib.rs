@@ -29,4 +29,4 @@ pub use native_context::{
 };
 pub use types::{VEC_DATA_OFFSET, VEC_LENGTH_OFFSET};
 pub use value_utils::{deserialize_into, serialize};
-pub use verifier::{verify_function, verify_program, VerificationError};
+pub use verifier::{assert_verified, verify_function, verify_program, VerificationError};

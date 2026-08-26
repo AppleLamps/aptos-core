@@ -52,16 +52,17 @@ module 0x1::test {
     // SAFETY: `fib` is held alive by the executable cache via `guard`.
     let fib = unsafe { fib.as_ref_unchecked() };
 
+    mono_move_runtime::assert_verified(fib, &guard);
     let mut interpreter = InterpreterContext::new(
         loader,
-        read_set,
         GasMeter::new(10),
         &mono_move_core::NoResourceProvider,
         &natives,
-        fib,
-    );
-    interpreter.set_root_arg(0, &10u64.to_le_bytes());
-    let err = interpreter.run().unwrap_err();
+    )
+    .with_read_set(read_set);
+    let mut call = interpreter.build_call(fib, &[]);
+    call.arg(&10u64).expect("argument placement succeeds");
+    let err = call.run().unwrap_err();
     assert!(err.downcast_ref::<GasExhaustedError>().is_some(),);
 }
 

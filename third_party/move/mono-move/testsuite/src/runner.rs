@@ -541,15 +541,28 @@ fn execute_function_v2(
         extensions,
         heap_size,
         |runner| {
+            // Signer arguments back the entry's signer parameters, in order.
+            let signers: Vec<[u8; move_core_types::account_address::AccountAddress::LENGTH]> = args
+                .iter()
+                .zip(arg_kinds.iter())
+                .filter(|(_, kind)| matches!(kind, PrimitiveKind::Signer))
+                .map(|(arg, kind)| {
+                    kind.parse_to_bytes(arg)
+                        .try_into()
+                        .expect("a signer argument is 32 bytes")
+                })
+                .collect();
             let result = runner.run(
-                |interpreter| {
-                    let mut offset: u32 = 0;
+                &signers,
+                |call| {
                     for (arg, kind) in args.iter().zip(arg_kinds.iter()) {
-                        offset = mono_move_core::align_up_u32(offset, kind.align());
-                        let bytes = kind.parse_to_bytes(arg);
-                        interpreter.set_root_arg(offset, &bytes);
-                        offset += kind.size();
+                        match kind {
+                            PrimitiveKind::Signer => call.signer()?,
+                            // A scalar's little-endian bytes are its BCS form.
+                            _ => call.arg_bcs(&kind.parse_to_bytes(arg))?,
+                        }
                     }
+                    Ok(())
                 },
                 |interpreter| {
                     let mut ret_off: u32 = 0;

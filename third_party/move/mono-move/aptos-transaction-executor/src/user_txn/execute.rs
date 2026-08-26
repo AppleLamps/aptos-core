@@ -99,7 +99,7 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         let extensions = transaction_extensions(&txn_data, self.usage);
 
         let max_gas = txn_data.max_gas_amount;
-        let mut interp = InterpreterContext::new_idle(
+        let mut interp = InterpreterContext::new(
             loader,
             // TODO(metering): MonoMove gas units are uncalibrated; budgeting
             // 1:1 against the transaction's gas units is a placeholder.

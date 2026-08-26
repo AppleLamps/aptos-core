@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use mono_move_core::{
     native::{NativeExtensions, NativeName, NoNatives},
     types::EMPTY_TYPE_LIST,
-    Function, GasMeter, Interner, NoResourceProvider,
+    Function, GasMeter, Interner, NoResourceProvider, VMResult,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
@@ -22,7 +22,8 @@ use mono_move_natives::{
     Dispatch,
 };
 use mono_move_runtime::{
-    InterpreterContext, ProductionContextFamily, ProductionNativeRegistry, RuntimeStatus,
+    CallBuilder, InterpreterContext, ProductionContextFamily, ProductionNativeRegistry,
+    RuntimeStatus,
 };
 use move_core_types::{
     account_address::AccountAddress, identifier::IdentStr, vm_status::AbortLocation,
@@ -63,19 +64,20 @@ impl<'guard> MonoRunner<'guard> {
         self.gc_count
     }
 
-    /// Run the entry function once. `set_args` places arguments into the root
-    /// frame before execution; on success `extract_returns` reads results from
-    /// it.
+    /// Run the entry function once. `signers` backs the entry's signer
+    /// parameters and `place_args` fills the rest through the call builder; on
+    /// success `extract_returns` reads results from the root frame.
     pub fn run<R>(
         &mut self,
-        set_args: impl FnOnce(&mut InterpreterContext<'guard>),
+        signers: &[[u8; AccountAddress::LENGTH]],
+        place_args: impl FnOnce(&mut CallBuilder<'_, '_>) -> VMResult<()>,
         extract_returns: impl FnOnce(&InterpreterContext<'guard>) -> R,
     ) -> RunResult<R> {
-        // Each run starts from a clean state with a full budget, reusing the
-        // already-allocated stack and heap buffers.
-        self.interp.reset(self.function, GAS_BUDGET);
-        set_args(&mut self.interp);
-        let result = match self.interp.run() {
+        // Each run is its own transaction: a clean state with a full budget,
+        // reusing the already-allocated stack and heap buffers.
+        self.interp.reset_for_test(GAS_BUDGET);
+        let mut call = self.interp.build_call(self.function, signers);
+        let result = match place_args(&mut call).and_then(|()| call.run()) {
             Err(err) => RunResult::Error(format!("{}", err)),
             Ok(RuntimeStatus::Success) => RunResult::Success(extract_returns(&self.interp)),
             Ok(RuntimeStatus::Aborted {
@@ -93,17 +95,19 @@ impl<'guard> MonoRunner<'guard> {
     }
 
     /// Call an entry whose args are 8-byte words and that returns a single
-    /// 8-byte word. Each arg is written at a consecutive 8-byte offset; the
-    /// lone result is read from offset 0 as a raw `u64`. Callers reinterpret
-    /// those bits (e.g. `as i64`) when the entry's return type is signed.
+    /// 8-byte word. Args are placed as raw little-endian bytes, so a signed
+    /// word parameter accepts the caller's bit pattern; the lone result is
+    /// read from offset 0 as a raw `u64` and reinterpreted by the caller.
     pub fn call_words(&mut self, args: &[u64]) -> Result<u64> {
         match self.run(
-            |interp| {
-                for (index, value) in args.iter().enumerate() {
-                    interp.set_root_arg((index * 8) as u32, &value.to_le_bytes());
+            &[],
+            |call| {
+                for value in args {
+                    call.arg_bcs(&value.to_le_bytes())?;
                 }
+                Ok(())
             },
-            |interp| interp.root_result(),
+            |interp| interp.root_result_u64_for_test(),
         ) {
             RunResult::Success(value) => Ok(value),
             RunResult::Aborted { code, message, .. } => match message {
@@ -191,26 +195,13 @@ pub fn with_mono_function<'guard, 'ctx, R>(
             Err(err) => return Err(anyhow!("failed to load function: {}", err)),
         };
 
-    let interp = match heap_size {
-        Some(n) => InterpreterContext::with_heap_size(
-            loader,
-            read_set,
-            gas_meter,
-            &NoResourceProvider,
-            &natives,
-            function,
-            n,
-        ),
-        None => InterpreterContext::new(
-            loader,
-            read_set,
-            gas_meter,
-            &NoResourceProvider,
-            &natives,
-            function,
-        ),
+    mono_move_runtime::assert_verified(function, guard);
+    let mut interp = InterpreterContext::new(loader, gas_meter, &NoResourceProvider, &natives)
+        .with_read_set(read_set)
+        .with_extensions(extensions);
+    if let Some(n) = heap_size {
+        interp = interp.with_heap_size(n);
     }
-    .with_extensions(extensions);
 
     let mut runner = MonoRunner {
         interp,

@@ -38,15 +38,14 @@ use mono_move_core::{
     next_captured_value_offset,
     storage::resource_provider::InMemoryStorageKey,
     types::{view_type, view_type_list, InternedType, InternedTypeList, Type},
-    CallClosureOp, ClosureFuncRef, CmpKind, CodeOffset, ConstantPoolIndex, DescriptorId,
-    FrameOffset, Function, FunctionPtr, FunctionRef, GasMeter, IntBinaryOp, IntCastOp, IntNegateOp,
-    IntOperand, IntShiftOp, IntTy, LayoutProvider, MicroOp, PackClosureOp, ResourceProvider,
-    ShiftOperand, VMInternalError, VMResult, VecPackOp, VecUnpackOp,
-    CAPTURED_DATA_TAG_MATERIALIZED, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_VALUES_OFFSET,
-    CAPTURED_DATA_VALUES_SIZE_OFFSET, CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DESCRIPTOR_ID,
-    CLOSURE_FUNC_REF_OFFSET, CLOSURE_MASK_OFFSET, FRAME_METADATA_SIZE, FUNC_REF_PAYLOAD_OFFSET,
-    FUNC_REF_TAG_OFFSET, FUNC_REF_TAG_RESOLVED, FUNC_REF_TAG_UNRESOLVED, MAX_ALIGN,
-    OBJECT_HEADER_SIZE,
+    CallClosureOp, ClosureFuncRef, CmpKind, CodeOffset, ConstantPoolIndex, FrameOffset, Function,
+    FunctionPtr, FunctionRef, GasMeter, IntBinaryOp, IntCastOp, IntNegateOp, IntOperand,
+    IntShiftOp, IntTy, LayoutProvider, MicroOp, PackClosureOp, ResourceProvider, ShiftOperand,
+    VMInternalError, VMResult, VecPackOp, VecUnpackOp, CAPTURED_DATA_TAG_MATERIALIZED,
+    CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
+    CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DESCRIPTOR_ID, CLOSURE_FUNC_REF_OFFSET,
+    CLOSURE_MASK_OFFSET, FRAME_METADATA_SIZE, FUNC_REF_PAYLOAD_OFFSET, FUNC_REF_TAG_OFFSET,
+    FUNC_REF_TAG_RESOLVED, FUNC_REF_TAG_UNRESOLVED, MAX_ALIGN, OBJECT_HEADER_SIZE,
 };
 use mono_move_global_context::ExecutionGuard;
 use mono_move_loader::{Loader, ModuleReadSet};
@@ -308,13 +307,16 @@ impl CallBuilder<'_, '_> {
         }
     }
 
-    /// Runs the prepared call once every parameter has been filled.
+    /// Runs the call once every parameter has been filled: prepares the
+    /// machine for the function (the arguments live in the parameter region,
+    /// which preparation never touches) and executes it.
     pub fn run(self) -> VMResult<RuntimeStatus> {
         if self.next_param != self.func.param_slots.len() {
             invariant_violation!(Unreachable(
                 "not enough arguments for the function".to_string()
             ));
         }
+        self.interp.prepare_call(self.func);
         self.interp.run()
     }
 }
@@ -333,14 +335,12 @@ fn abort_location(module_id: InternedModuleId) -> VMResult<AbortLocation> {
 /// Per-transaction interpreter context with a unified call stack and a
 /// GC-managed heap: owns the transaction state (code loader and read-set, gas
 /// meter, native extensions, resource read-write set) and the machine state
-/// (stack, heap, VM registers). Interpreter sessions are [`Self::prepare_call`] /
-/// [`Self::reset`] calls on the same context, so state like the heap and the
-/// read-write set lives across sessions within one transaction.
+/// (stack, heap, VM registers). Interpreter sessions are [`Self::build_call`]
+/// invocations on the same context, so state like the heap and the read-write
+/// set lives across sessions within one transaction.
 ///
-/// Construction wires in the transaction inputs (loader, read-set and gas
-/// meter carried over from loading the entry function, resource provider,
-/// natives) and verifies the entry function; further sessions reuse the
-/// buffers via [`reset`](Self::reset).
+/// Construction wires in the transaction inputs (loader, gas meter, resource
+/// provider, natives) with no call prepared.
 pub struct InterpreterContext<'guard> {
     /// Per-transaction code loader; also the access point for the execution
     /// guard (descriptor/layout lookups). The loader's global-context
@@ -377,79 +377,9 @@ pub struct InterpreterContext<'guard> {
 }
 
 impl<'guard> InterpreterContext<'guard> {
+    /// Creates a context with no call prepared and an empty read-set; the
+    /// first session begins with [`build_call`](Self::build_call).
     pub fn new(
-        loader: Loader<'guard, 'guard>,
-        read_set: ModuleReadSet<'guard>,
-        gas_meter: GasMeter,
-        resource_provider: &'guard dyn ResourceProvider,
-        natives: &'guard ProductionNativeRegistry,
-        entry: &Function,
-    ) -> Self {
-        Self::with_heap_size(
-            loader,
-            read_set,
-            gas_meter,
-            resource_provider,
-            natives,
-            entry,
-            DEFAULT_HEAP_SIZE,
-        )
-    }
-
-    /// Create a new context with a custom heap size (for testing GC pressure).
-    /// Verifies `entry` and installs it, ready for [`run`](Self::run); panics
-    /// if verification fails. `read_set` and `gas_meter` carry over the
-    /// entry-load state (the entry's module must be in the read-set for its
-    /// constants and call targets to resolve).
-    pub fn with_heap_size(
-        loader: Loader<'guard, 'guard>,
-        read_set: ModuleReadSet<'guard>,
-        gas_meter: GasMeter,
-        resource_provider: &'guard dyn ResourceProvider,
-        natives: &'guard ProductionNativeRegistry,
-        entry: &Function,
-        heap_size: usize,
-    ) -> Self {
-        let verification_errors = crate::verifier::verify_function(entry, loader.guard());
-        assert!(
-            verification_errors.is_empty(),
-            "verification failed:\n{}",
-            verification_errors
-                .iter()
-                .map(|e| format!("  {}", e))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-
-        let stack = MemoryRegion::new_zeroed(DEFAULT_STACK_SIZE);
-        let base = stack.as_ptr();
-
-        unsafe {
-            write_u64(base, META_SAVED_PC_OFFSET, 0);
-            write_u64(base, META_SAVED_FP_OFFSET, 0);
-            write_ptr(base, META_SAVED_FUNC_PTR_OFFSET, null());
-        }
-
-        Self {
-            loader,
-            read_set,
-            gas_meter,
-            natives,
-            extensions: NativeExtensions::new(),
-            resource_provider,
-            registers: VMRegisters::new(&stack, entry),
-            stack,
-            heap: Heap::new(heap_size),
-            root_pool: RootPool::new(),
-            read_write_set: ResourceReadWriteSet::new(),
-            rng: StdRng::seed_from_u64(0),
-        }
-    }
-
-    /// Creates a context with no function installed and an empty read-set:
-    /// for drivers that resolve their first function through the context
-    /// itself. [`prepare_call`](Self::prepare_call) must run before execution.
-    pub fn new_idle(
         loader: Loader<'guard, 'guard>,
         gas_meter: GasMeter,
         resource_provider: &'guard dyn ResourceProvider,
@@ -478,6 +408,26 @@ impl<'guard> InterpreterContext<'guard> {
             read_write_set: ResourceReadWriteSet::new(),
             rng: StdRng::seed_from_u64(0),
         }
+    }
+
+    /// Replaces the heap with one of `heap_size` bytes: a test knob for GC
+    /// pressure. Only valid before the first call, while nothing points into
+    /// the heap yet.
+    pub fn with_heap_size(mut self, heap_size: usize) -> Self {
+        assert!(
+            self.registers.is_idle(),
+            "the heap may only be resized before the first call"
+        );
+        self.heap = Heap::new(heap_size);
+        self
+    }
+
+    /// Installs the read-set of modules loaded outside the context (e.g. an
+    /// entry function loaded straight off the loader), so their constants and
+    /// call targets resolve. Replaces the context's read-set.
+    pub fn with_read_set(mut self, read_set: ModuleReadSet<'guard>) -> Self {
+        self.read_set = read_set;
+        self
     }
 
     /// Install the per-transaction native extensions. Replaces any previously
@@ -616,9 +566,9 @@ impl<'guard> InterpreterContext<'guard> {
     }
 
     /// Reset the context to call a different function, preserving the heap.
-    ///
-    /// Use `set_root_arg` to place arguments before calling `run()`.
-    pub fn prepare_call(&mut self, func: &Function) {
+    /// Runs as part of [`CallBuilder::run`], after the arguments are placed:
+    /// they live in the parameter region, which this never touches.
+    fn prepare_call(&mut self, func: &Function) {
         let base = self.stack.as_ptr();
 
         // Reset execution state to root frame.
@@ -644,11 +594,14 @@ impl<'guard> InterpreterContext<'guard> {
         }
     }
 
-    /// Resets the context to run `func` again from a clean state, reusing the already-allocated
-    /// stack and heap buffers instead of reallocating them. Place arguments with
-    /// [`set_root_arg`](Self::set_root_arg) before calling [`run`](Self::run).
-    pub fn reset(&mut self, func: &Function, gas_budget: u64) {
-        self.prepare_call(func);
+    /// Wipes the transaction state (heap, read-write set, gas, GC roots),
+    /// reusing the allocated buffers, so a repeat-run test or bench harness
+    /// keeps construction out of its measured loop. Installed extensions are
+    /// NOT wiped; production creates a fresh context per transaction instead.
+    ///
+    /// TODO(cleanup): figure out if there's a way to remove this without
+    /// affecting the benchmarks.
+    pub fn reset_for_test(&mut self, gas_budget: u64) {
         self.heap.reset();
         self.read_write_set = ResourceReadWriteSet::new();
         self.root_pool = RootPool::new();
@@ -657,12 +610,12 @@ impl<'guard> InterpreterContext<'guard> {
     }
 
     /// Read a u64 from the root frame's slot 0 (where the result lands).
-    pub fn root_result(&self) -> u64 {
+    pub fn root_result_u64_for_test(&self) -> u64 {
         unsafe { read_u64(self.stack.as_ptr(), FRAME_METADATA_SIZE) }
     }
 
     /// Read a u64 from the root frame at the given byte offset.
-    pub fn root_result_at(&self, offset: u32) -> u64 {
+    pub fn root_result_u64_at_for_test(&self, offset: u32) -> u64 {
         unsafe { read_u64(self.stack.as_ptr(), FRAME_METADATA_SIZE + offset as usize) }
     }
 
@@ -710,32 +663,16 @@ impl<'guard> InterpreterContext<'guard> {
         }
     }
 
-    /// Copy argument bytes into the root frame at the given byte offset.
-    pub fn set_root_arg(&mut self, offset: u32, arg: &[u8]) {
-        unsafe {
-            let dst = self
-                .stack
-                .as_ptr()
-                .add(FRAME_METADATA_SIZE + offset as usize);
-            std::ptr::copy_nonoverlapping(arg.as_ptr(), dst, arg.len());
-        }
-    }
-
-    /// Read a raw heap pointer from the root frame at the given byte offset.
-    pub fn root_heap_ptr(&self, offset: u32) -> *const u8 {
-        unsafe { read_ptr(self.stack.as_ptr(), FRAME_METADATA_SIZE + offset as usize) }
-    }
-
-    /// Starts a call to `func`: resets the machine for it and returns the
-    /// builder that places its arguments. `signers` backs the call's signer
-    /// parameters, consumed in order; the buffers sit outside the VM heap, so
-    /// the GC leaves the references to them alone.
+    /// Starts a call to `func`, returning the builder that places its
+    /// arguments; [`CallBuilder::run`] then prepares the machine and executes.
+    /// `signers` backs the call's signer parameters, consumed in order; the
+    /// buffers sit outside the VM heap, so the GC leaves the references to
+    /// them alone.
     pub fn build_call<'a>(
         &'a mut self,
         func: &'a Function,
         signers: &'a [[u8; 32]],
     ) -> CallBuilder<'a, 'guard> {
-        self.prepare_call(func);
         CallBuilder {
             interp: self,
             func,
@@ -743,35 +680,6 @@ impl<'guard> InterpreterContext<'guard> {
             next_signer: 0,
             next_param: 0,
         }
-    }
-
-    /// Allocate a vector of `u64` values on the heap and return its address
-    /// as a `u64` suitable for embedding in args. Useful for passing pre-built
-    /// data into a program without generating initialization micro-ops.
-    pub fn alloc_u64_vec(&mut self, descriptor_id: DescriptorId, values: &[u64]) -> VMResult<u64> {
-        if self.registers.is_idle() {
-            invariant_violation!(Unreachable(
-                "allocation on an idle context: no call was prepared".to_string()
-            ));
-        }
-        let n = values.len() as u64;
-        let ptr = alloc_vec!(
-            self,
-            self.registers.fp,
-            self.registers.pc,
-            self.registers.func,
-            descriptor_id,
-            8,
-            n
-        )?;
-        unsafe {
-            write_u64(ptr, VEC_LENGTH_OFFSET, n);
-            let data = ptr.add(VEC_DATA_OFFSET);
-            for (i, &v) in values.iter().enumerate() {
-                write_u64(data, i * 8, v);
-            }
-        }
-        Ok(ptr as u64)
     }
 }
 
@@ -1343,7 +1251,7 @@ impl InterpreterContext<'_> {
         Ok(())
     }
 
-    pub fn run(&mut self) -> VMResult<RuntimeStatus> {
+    fn run(&mut self) -> VMResult<RuntimeStatus> {
         if self.registers.is_idle() {
             invariant_violation!(Unreachable(
                 "run on an idle context: no call was prepared".to_string()

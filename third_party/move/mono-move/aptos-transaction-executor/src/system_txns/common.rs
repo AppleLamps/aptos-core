@@ -90,7 +90,7 @@ impl<'a> AptosTransactionExecutor<'a> {
         // is supposed to run through `call_system_function_unmetered`, which
         // grants free execution, and in case it is not and anything accidentally
         // gets metered, it fails on the first charge.
-        InterpreterContext::new_idle(loader, GasMeter::new(0), self.data_provider, self.natives)
+        InterpreterContext::new(loader, GasMeter::new(0), self.data_provider, self.natives)
             .with_extensions(extensions_with(txn_context, self.usage))
     }
 }

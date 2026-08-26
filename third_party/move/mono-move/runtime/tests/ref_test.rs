@@ -54,8 +54,8 @@ fn ref_self_copy() {
     };
     let result =
         common::with_test_interpreter(&function, u64::MAX, NativeExtensions::new(), |ctx| {
-            ctx.run().unwrap();
-            ctx.root_result()
+            ctx.build_call(&function, &[]).run().unwrap();
+            ctx.root_result_u64_for_test()
         });
 
     assert_eq!(
