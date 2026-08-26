@@ -4,28 +4,29 @@
 //! Common utilities shared by all system transactions.
 
 use crate::{
-    calls::{call_system_function_unmetered, into_result, invariant_violation},
+    calls::{call_system_function_unmetered, into_result},
     errors::{ExecutionStatus, MoveExecutionFailure},
     executor::AptosTransactionExecutor,
     natives::extensions_with,
     outcome::TxnOutcome,
 };
-use anyhow::anyhow;
 use aptos_types::{
     block_metadata::BlockMetadata,
     block_metadata_ext::BlockMetadataExt,
     fee_statement::FeeStatement,
     transaction::{BlockEpiloguePayload, SessionId},
 };
-use mono_move_core::{GasMeter, Interner};
+use mono_move_core::{GasMeter, Interner, VMInternalError};
 use mono_move_global_context::ExecutionGuard;
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy};
 use mono_move_natives::TransactionContextExtension;
-use mono_move_runtime::InterpreterContext;
+use mono_move_runtime::{CallBuilder, InterpreterContext};
 use move_core_types::{account_address::AccountAddress, ident_str, identifier::IdentStr};
-use serde::Serialize;
 
 const BLOCK: &IdentStr = ident_str!("block");
+
+/// The VM's signer (`0x0`), which every `0x1::block` call runs as.
+const VM_SIGNER: [[u8; AccountAddress::LENGTH]; 1] = [[0; AccountAddress::LENGTH]];
 
 /// A system transaction's session identity: what seeds its transaction
 /// context in place of user-transaction metadata.
@@ -103,19 +104,13 @@ pub(super) fn system_txn_outcome<'guard>(interp: InterpreterContext<'guard>) -> 
     }
 }
 
-/// BCS-encodes one system-call argument.
-pub(super) fn serialize<T: Serialize>(value: &T) -> Result<Vec<u8>, MoveExecutionFailure> {
-    bcs::to_bytes(value)
-        .map_err(|e| invariant_violation(anyhow!("system call argument does not serialize: {e}")))
-        .map_err(MoveExecutionFailure::RuntimeError)
-}
-
-/// Calls `0x1::block::<function>` as the VM (`0x0`).
+/// Calls `0x1::block::<function>` as the VM (`0x0`), with the arguments
+/// placed by `place` (the VM signer included).
 pub(super) fn call_block_function(
     interp: &mut InterpreterContext<'_>,
     guard: &ExecutionGuard<'_>,
     function: &IdentStr,
-    args: &[Vec<u8>],
+    place: impl FnOnce(&mut CallBuilder<'_, '_>) -> Result<(), VMInternalError>,
 ) -> Result<(), MoveExecutionFailure> {
     let status = call_system_function_unmetered(
         guard,
@@ -124,8 +119,8 @@ pub(super) fn call_block_function(
         BLOCK,
         function,
         guard.type_list_of(&[]),
-        &[AccountAddress::ZERO.into_bytes()],
-        args,
+        &VM_SIGNER,
+        place,
     )
     .map_err(MoveExecutionFailure::RuntimeError)?;
     into_result(status)

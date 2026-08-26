@@ -8,10 +8,9 @@
 
 use super::metadata::TxnMetadata;
 use crate::{
-    calls::{call_system_function_unmetered, into_result, invariant_violation},
+    calls::{call_system_function_unmetered, into_result},
     errors::MoveExecutionFailure,
 };
-use anyhow::anyhow;
 use aptos_types::{
     fee_statement::FeeStatement,
     transaction::{EpilogueArgs, PrologueArgs},
@@ -48,7 +47,8 @@ impl TxnSigners {
     }
 }
 
-/// Calls `0x1::transaction_validation::<function>(signers…, args)`.
+/// Calls `0x1::transaction_validation::<function>(sender, fee_payer, args)`,
+/// with the argument struct placed directly as a VM value.
 fn call_validation_function_unmetered(
     guard: &ExecutionGuard<'_>,
     interp: &mut InterpreterContext<'_>,
@@ -56,8 +56,6 @@ fn call_validation_function_unmetered(
     signers: &TxnSigners,
     args: &impl Serialize,
 ) -> Result<RuntimeStatus, VMInternalError> {
-    let args_blob = bcs::to_bytes(args)
-        .map_err(|e| invariant_violation(anyhow!("validation args do not serialize: {e}")))?;
     call_system_function_unmetered(
         guard,
         interp,
@@ -66,7 +64,11 @@ fn call_validation_function_unmetered(
         function,
         guard.type_list_of(&[]),
         signers.as_slice(),
-        &[args_blob],
+        |call| {
+            call.signer()?; // sender
+            call.signer()?; // fee payer
+            call.arg(args)
+        },
     )
 }
 

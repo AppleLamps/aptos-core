@@ -20,6 +20,7 @@ use crate::{
         MemoryRegion,
     },
     native_context::{ProductionNativeContext, ProductionNativeRegistry},
+    place::place_into,
     types::{
         ABORT_MESSAGE_SIZE_LIMIT, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, META_SAVED_FP_OFFSET,
         META_SAVED_FUNC_PTR_OFFSET, META_SAVED_PC_OFFSET, VEC_DATA_OFFSET, VEC_LENGTH_OFFSET,
@@ -54,6 +55,7 @@ use move_core_types::{
     vm_status::AbortLocation,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use serde::Serialize;
 use std::{
     cell::Ref,
     ptr::{null, NonNull},
@@ -193,6 +195,127 @@ impl<'guard> SessionEffects<'guard> {
     /// pointer-identified interned types.
     pub fn originates_from_provider(&self, provider: &dyn ResourceProvider) -> bool {
         std::ptr::addr_eq(self.resource_provider, provider)
+    }
+}
+
+/// Typed, in-order placement of one call's arguments: created by
+/// [`InterpreterContext::build_call`], filled slot by slot, and finished with
+/// [`run`](Self::run). Every value is checked against its parameter's declared
+/// type, so slot offsets and types agree by construction.
+pub struct CallBuilder<'a, 'guard> {
+    interp: &'a mut InterpreterContext<'guard>,
+    func: &'a Function,
+    /// External signer buffers, consumed in order; borrowed for `'a`, so they
+    /// outlive the call run through this builder.
+    signers: &'a [[u8; 32]],
+    next_signer: usize,
+    next_param: usize,
+}
+
+impl CallBuilder<'_, '_> {
+    /// The parameter types of the called function, for callers that route
+    /// each parameter by its kind.
+    pub fn param_tys(&self) -> &[InternedType] {
+        &self.func.param_tys
+    }
+
+    /// Advances to the next parameter slot.
+    fn next_slot(&mut self) -> VMResult<(u32, InternedType)> {
+        let index = self.next_param;
+        let (Some(slot), Some(ty)) = (
+            self.func.param_slots.get(index),
+            self.func.param_tys.get(index),
+        ) else {
+            invariant_violation!(Unreachable(
+                "more arguments than the function's parameters".to_string()
+            ));
+        };
+        self.next_param += 1;
+        Ok((slot.offset.0, *ty))
+    }
+
+    /// Fills the next parameter from the next signer buffer: by value for
+    /// `signer`, by reference for `&signer`.
+    pub fn signer(&mut self) -> VMResult<()> {
+        let (offset, ty) = self.next_slot()?;
+        let Some(buf) = self.signers.get(self.next_signer) else {
+            invariant_violation!(Unreachable(
+                "not enough signers for the function".to_string()
+            ));
+        };
+        self.next_signer += 1;
+        let base = self.interp.stack.as_ptr();
+        match view_type(ty) {
+            Type::Signer => {
+                // SAFETY: the slot is a parameter of the root frame, 32 bytes
+                // wide per its type.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        buf.as_ptr(),
+                        base.add(FRAME_METADATA_SIZE + offset as usize),
+                        buf.len(),
+                    )
+                };
+                Ok(())
+            },
+            Type::ImmutRef { inner } | Type::MutRef { inner }
+                if matches!(view_type(*inner), Type::Signer) =>
+            {
+                // SAFETY: the slot is a reference-typed parameter of the root
+                // frame; the buffer outlives the builder (and so the call) and
+                // sits outside the VM heap, away from the GC.
+                unsafe {
+                    write_fat_ptr(base, FRAME_METADATA_SIZE + offset as usize, buf.as_ptr(), 0)
+                };
+                Ok(())
+            },
+            _ => invariant_violation!(Unreachable("the parameter is not a signer".to_string())),
+        }
+    }
+
+    /// Places a Rust value directly as the next parameter's VM value. The
+    /// value must mirror the parameter's Move type the way its BCS encoding
+    /// would (see `place_into`).
+    pub fn arg<T: Serialize + ?Sized>(&mut self, value: &T) -> VMResult<()> {
+        let (offset, ty) = self.next_slot()?;
+        let guard = self.interp.loader.guard();
+        // SAFETY: `offset` and `ty` come from the function's own signature, so
+        // the slot is writable for the type's in-memory size.
+        unsafe {
+            let dst = self
+                .interp
+                .stack
+                .as_ptr()
+                .add(FRAME_METADATA_SIZE + offset as usize);
+            place_into(guard, &mut self.interp.heap, ty, value, dst)
+        }
+    }
+
+    /// Deserializes a BCS-encoded argument (e.g. from a transaction payload)
+    /// into the next parameter.
+    pub fn arg_bcs(&mut self, bytes: &[u8]) -> VMResult<()> {
+        let (offset, ty) = self.next_slot()?;
+        let guard = self.interp.loader.guard();
+        // SAFETY: `offset` and `ty` come from the function's own signature, so
+        // the slot is writable for the type's in-memory size.
+        unsafe {
+            let dst = self
+                .interp
+                .stack
+                .as_ptr()
+                .add(FRAME_METADATA_SIZE + offset as usize);
+            value_utils::deserialize_into(guard, &mut self.interp.heap, ty, bytes, dst)
+        }
+    }
+
+    /// Runs the prepared call once every parameter has been filled.
+    pub fn run(self) -> VMResult<RuntimeStatus> {
+        if self.next_param != self.func.param_slots.len() {
+            invariant_violation!(Unreachable(
+                "not enough arguments for the function".to_string()
+            ));
+        }
+        self.interp.run()
     }
 }
 
@@ -598,52 +721,27 @@ impl<'guard> InterpreterContext<'guard> {
         }
     }
 
-    /// Place a reference to `target` in the root frame at the given byte offset.
-    ///
-    /// # Safety
-    ///
-    /// `target` must stay valid and pinned until the call finishes. Pointing
-    /// outside the VM heap also keeps it away from the GC.
-    pub unsafe fn set_root_ref_arg(&mut self, offset: u32, target: *const u8) {
-        // SAFETY: the offset is a parameter slot of the root frame, so it is
-        // within the stack and wide enough for a reference.
-        unsafe {
-            write_fat_ptr(
-                self.stack.as_ptr(),
-                FRAME_METADATA_SIZE + offset as usize,
-                target,
-                0,
-            )
-        };
-    }
-
     /// Read a raw heap pointer from the root frame at the given byte offset.
     pub fn root_heap_ptr(&self, offset: u32) -> *const u8 {
         unsafe { read_ptr(self.stack.as_ptr(), FRAME_METADATA_SIZE + offset as usize) }
     }
 
-    /// Deserialize a BCS-encoded argument of type `ty` into the root frame at `offset`, allocating
-    /// any nested heap data on this context's heap. Handles struct/vector arguments, unlike
-    /// [`set_root_arg`](Self::set_root_arg) (a raw copy for primitives only).
-    ///
-    /// # Safety
-    ///
-    /// `offset` and `ty` must correspond to a real parameter slot, and `ty` must not be a reference.
-    pub unsafe fn deserialize_root_arg(
-        &mut self,
-        offset: u32,
-        ty: InternedType,
-        bytes: &[u8],
-    ) -> VMResult<()> {
-        let dst = unsafe {
-            self.stack
-                .as_ptr()
-                .add(FRAME_METADATA_SIZE + offset as usize)
-        };
-        // SAFETY: `dst` is a slot in the root frame (caller guarantees offset/ty match a
-        // parameter); the guard is the LayoutProvider and `heap` is where nested data is boxed.
-        unsafe {
-            value_utils::deserialize_into(self.loader.guard(), &mut self.heap, ty, bytes, dst)
+    /// Starts a call to `func`: resets the machine for it and returns the
+    /// builder that places its arguments. `signers` backs the call's signer
+    /// parameters, consumed in order; the buffers sit outside the VM heap, so
+    /// the GC leaves the references to them alone.
+    pub fn build_call<'a>(
+        &'a mut self,
+        func: &'a Function,
+        signers: &'a [[u8; 32]],
+    ) -> CallBuilder<'a, 'guard> {
+        self.prepare_call(func);
+        CallBuilder {
+            interp: self,
+            func,
+            signers,
+            next_signer: 0,
+            next_param: 0,
         }
     }
 

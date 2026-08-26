@@ -9,6 +9,7 @@ pub(crate) mod heap;
 mod interpreter;
 pub(crate) mod memory;
 mod native_context;
+mod place;
 mod types;
 mod value_utils;
 mod verifier;
@@ -16,7 +17,7 @@ mod verifier;
 pub use error::{RuntimeError, RuntimeStatus};
 pub use global_storage::{ResourceReadWriteSet, WriteClass};
 pub use heap::Heap;
-pub use interpreter::{InterpreterContext, SessionEffects};
+pub use interpreter::{CallBuilder, InterpreterContext, SessionEffects};
 pub use memory::{
     read_ptr, read_u32, read_u64, vec_elem_ptr, write_object_header, write_ptr, write_u32,
     write_u64, MemoryRegion,

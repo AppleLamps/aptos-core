@@ -196,6 +196,7 @@ fn make_func(op: MicroOp) -> Function {
         code: Code::from_vec(vec![op, MicroOp::Return]),
         entry_gas: 0,
         param_slots: vec![],
+        param_tys: vec![],
         param_region_size: 0,
         param_and_local_sizes_sum: FRAME_SIZE as usize,
         extended_frame_size: FRAME_SIZE as usize + FRAME_METADATA_SIZE,
