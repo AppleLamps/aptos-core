@@ -549,88 +549,84 @@ pub fn make_all_aggregator_v2_natives<F: NativeContextFamily>() -> Vec<NativeEnt
     monomorphic_natives![
         (
             "0x1::aggregator_v2::create_aggregator",
-            &[U64_TY],
+            &U64_TY,
             native_create_aggregator::<_, u64>
         ),
         (
             "0x1::aggregator_v2::create_aggregator",
-            &[U128_TY],
+            &U128_TY,
             native_create_aggregator::<_, u128>
         ),
         (
             "0x1::aggregator_v2::create_unbounded_aggregator",
-            &[U64_TY],
+            &U64_TY,
             native_create_unbounded_aggregator::<_, u64>
         ),
         (
             "0x1::aggregator_v2::create_unbounded_aggregator",
-            &[U128_TY],
+            &U128_TY,
             native_create_unbounded_aggregator::<_, u128>
         ),
         (
             "0x1::aggregator_v2::try_add",
-            &[U64_TY],
+            &U64_TY,
             native_try_add::<_, u64>
         ),
         (
             "0x1::aggregator_v2::try_add",
-            &[U128_TY],
+            &U128_TY,
             native_try_add::<_, u128>
         ),
         (
             "0x1::aggregator_v2::try_sub",
-            &[U64_TY],
+            &U64_TY,
             native_try_sub::<_, u64>
         ),
         (
             "0x1::aggregator_v2::try_sub",
-            &[U128_TY],
+            &U128_TY,
             native_try_sub::<_, u128>
         ),
         (
             "0x1::aggregator_v2::is_at_least_impl",
-            &[U64_TY],
+            &U64_TY,
             native_is_at_least_impl::<_, u64>
         ),
         (
             "0x1::aggregator_v2::is_at_least_impl",
-            &[U128_TY],
+            &U128_TY,
             native_is_at_least_impl::<_, u128>
         ),
-        ("0x1::aggregator_v2::read", &[U64_TY], native_read::<_, u64>),
-        (
-            "0x1::aggregator_v2::read",
-            &[U128_TY],
-            native_read::<_, u128>
-        ),
+        ("0x1::aggregator_v2::read", &U64_TY, native_read::<_, u64>),
+        ("0x1::aggregator_v2::read", &U128_TY, native_read::<_, u128>),
         (
             "0x1::aggregator_v2::snapshot",
-            &[U64_TY],
+            &U64_TY,
             native_snapshot::<_, u64>
         ),
         (
             "0x1::aggregator_v2::snapshot",
-            &[U128_TY],
+            &U128_TY,
             native_snapshot::<_, u128>
         ),
         (
             "0x1::aggregator_v2::create_snapshot",
-            &[U64_TY],
+            &U64_TY,
             native_create_snapshot::<_, u64>
         ),
         (
             "0x1::aggregator_v2::create_snapshot",
-            &[U128_TY],
+            &U128_TY,
             native_create_snapshot::<_, u128>
         ),
         (
             "0x1::aggregator_v2::read_snapshot",
-            &[U64_TY],
+            &U64_TY,
             native_read_snapshot::<_, u64>
         ),
         (
             "0x1::aggregator_v2::read_snapshot",
-            &[U128_TY],
+            &U128_TY,
             native_read_snapshot::<_, u128>
         ),
         (
@@ -643,12 +639,12 @@ pub fn make_all_aggregator_v2_natives<F: NativeContextFamily>() -> Vec<NativeEnt
         ),
         (
             "0x1::aggregator_v2::derive_string_concat",
-            &[U64_TY],
+            &U64_TY,
             native_derive_string_concat::<_, u64>
         ),
         (
             "0x1::aggregator_v2::derive_string_concat",
-            &[U128_TY],
+            &U128_TY,
             native_derive_string_concat::<_, u128>
         ),
     ]

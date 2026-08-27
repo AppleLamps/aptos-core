@@ -15,8 +15,8 @@ pub use abi::{FrameSlot, NativeABI, NativeABIError};
 pub use context::NativeContext;
 pub use extension::{NativeExtension, NativeExtensions};
 pub use registry::{
-    NativeContextFamily, NativeFunction, NativeIdx, NativeName, NativeRegistry,
-    NativeRegistryError, NativeResolver, NoNatives,
+    Dispatch, NativeContextFamily, NativeDescriptor, NativeFunction, NativeIdx, NativeName,
+    NativeNameTable, NativeRegistryError, NativeResolver, NoNatives, TypeArgs,
 };
 pub use result::{native_invariant_violation, NativeStatus};
 pub use value::{Boxed, Opaque, Ref, TableHandle, VMValue, Vector};

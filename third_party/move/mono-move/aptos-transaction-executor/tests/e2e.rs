@@ -26,7 +26,7 @@ use aptos_types::{
 use aptos_vm_environment::environment::AptosEnvironment;
 use mono_move_aptos_state_view_providers::{StateViewModuleProvider, StateViewResourceProvider};
 use mono_move_aptos_transaction_executor::{
-    production_natives, AptosTransactionExecutor, TxnOutcome,
+    production_native_descriptors, production_natives, AptosTransactionExecutor, TxnOutcome,
 };
 use mono_move_global_context::GlobalContext;
 use move_core_types::vm_status::StatusCode;
@@ -80,7 +80,8 @@ fn execute_v2_with<S: StateView>(
     state: &S,
     run: impl for<'guard> FnOnce(&AptosTransactionExecutor<'guard>) -> TxnOutcome<'guard>,
 ) -> TransactionOutput {
-    let global_ctx = GlobalContext::with_num_execution_workers(1);
+    let global_ctx =
+        GlobalContext::with_num_execution_workers_and_natives(1, production_native_descriptors());
     let guard = global_ctx
         .try_execution_context(0)
         .expect("execution context is available");

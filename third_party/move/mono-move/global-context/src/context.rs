@@ -76,7 +76,10 @@ pub use loaded_module::{
 };
 mod module_cache;
 use module_cache::ModuleCache;
-use mono_move_core::interner::{InternedFunctionRef, InternedIdentifier, InternedModuleId};
+use mono_move_core::{
+    interner::{InternedFunctionRef, InternedIdentifier, InternedModuleId},
+    native::{Dispatch, NativeDescriptor, NativeName, NativeNameTable, TypeArgs},
+};
 use move_core_types::{account_address::AccountAddress, identifier::IdentStr};
 
 mod types;
@@ -133,6 +136,14 @@ struct Context {
     /// Published type layouts (the type-driven walk shape, separate from the
     /// GC object descriptors above).
     layouts: Layouts,
+    /// The native set this context resolves against, family-independent. Kept
+    /// so the name table can be rebuilt after every arena reset.
+    native_descriptors: Vec<NativeDescriptor>,
+    /// Native name → [`NativeIdx`] table, interned into the current arena.
+    /// Rebuilt from `native_descriptors` at construction and after each reset;
+    /// its interned keys are invalidated by an arena reset, like every other
+    /// arena-backed cache.
+    native_table: NativeNameTable,
 }
 
 /// Storage for the published object-descriptor set.
@@ -326,11 +337,12 @@ impl GlobalContext {
     /// Panics if the number of workers is 0, greater than 128 or is not a
     /// power of two.
     pub fn with_num_execution_workers(num_workers: usize) -> Self {
-        Self::with_num_execution_workers_and_config(num_workers, MaintenanceConfig::default())
+        Self::new(num_workers, MaintenanceConfig::default(), Vec::new())
     }
 
     /// Creates a new global context with the specified number of execution
     /// workers that can acquire [`ExecutionGuard`] and the maintenance config.
+    /// Resolves no natives.
     ///
     /// # Panics
     ///
@@ -339,6 +351,33 @@ impl GlobalContext {
     pub fn with_num_execution_workers_and_config(
         num_workers: usize,
         maintenance_config: MaintenanceConfig,
+    ) -> Self {
+        Self::new(num_workers, maintenance_config, Vec::new())
+    }
+
+    /// Creates a new global context with the specified number of execution
+    /// workers and the native set it resolves against. The descriptors are
+    /// kept so the interned name table can be rebuilt after each arena reset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of workers is 0, greater than 128 or is not a
+    /// power of two, or if two descriptors register under the same name.
+    pub fn with_num_execution_workers_and_natives(
+        num_workers: usize,
+        native_descriptors: Vec<NativeDescriptor>,
+    ) -> Self {
+        Self::new(
+            num_workers,
+            MaintenanceConfig::default(),
+            native_descriptors,
+        )
+    }
+
+    fn new(
+        num_workers: usize,
+        maintenance_config: MaintenanceConfig,
+        native_descriptors: Vec<NativeDescriptor>,
     ) -> Self {
         assert!(
             num_workers > 0 && num_workers <= 128,
@@ -349,7 +388,7 @@ impl GlobalContext {
             "Number of workers must be a power of two, got {num_workers}"
         );
 
-        Self {
+        let mut this = Self {
             ctx: Context {
                 identifiers: DashMap::default(),
                 module_ids: DashMap::default(),
@@ -359,10 +398,14 @@ impl GlobalContext {
                 module_cache: ModuleCache::new(),
                 descriptors: Descriptors::default(),
                 layouts: Layouts::default(),
+                native_descriptors,
+                native_table: NativeNameTable::new(),
             },
             global_arena: GlobalArenaPool::with_num_arenas(num_workers),
             maintenance_config,
-        }
+        };
+        rebuild_native_table(&mut this.ctx, &this.global_arena);
+        this
     }
 
     /// Transitions to maintenance mode by obtaining a [`MaintenanceGuard`]
@@ -441,7 +484,44 @@ impl<'ctx> MaintenanceGuard<'ctx> {
         unsafe {
             self.global_arena.reset_all_arenas_unchecked();
         }
+
+        // The name table's interned keys were invalidated by the reset (and
+        // cleared above); rebuild them into the fresh arena from the surviving
+        // descriptor list.
+        rebuild_native_table(self.ctx, self.global_arena);
     }
+}
+
+/// Rebuilds the native name table from the context's descriptor list, interning
+/// each qualified name into the current arena. Called at construction and after
+/// every arena reset.
+///
+/// A transient [`ExecutionGuard`] over worker 0's arena reuses the interning
+/// path; the guard is dropped before the table is written back so the mutable
+/// borrow of the context is free. Worker 0's arena is guaranteed free here:
+/// construction runs before any execution context is handed out, and reset runs
+/// during the maintenance phase where no execution guard can co-exist.
+///
+/// # Panics
+///
+/// Panics if worker 0's arena is already locked, or if two descriptors register
+/// under the same name.
+fn rebuild_native_table(ctx: &mut Context, global_arena: &GlobalArenaPool) {
+    let guard = ExecutionGuard {
+        ctx,
+        global_arena: global_arena
+            .try_lock_arena(0)
+            .expect("worker 0 arena must be free while building the native table"),
+    };
+    let mut table = NativeNameTable::new();
+    for descriptor in &guard.ctx.native_descriptors {
+        let name = guard.native_name(descriptor);
+        table
+            .push(name)
+            .expect("duplicate native descriptor in native set");
+    }
+    drop(guard);
+    ctx.native_table = table;
 }
 
 impl<'ctx> ExecutionGuard<'ctx> {
@@ -767,6 +847,49 @@ impl<'ctx> LayoutProvider for ExecutionGuard<'ctx> {
     }
 }
 
+impl<'ctx> ExecutionGuard<'ctx> {
+    /// The native name table for the current arena epoch. Borrowed by the
+    /// executor to build the runtime's native registry view.
+    pub fn native_table(&self) -> &NativeNameTable {
+        &self.ctx.native_table
+    }
+
+    /// Interns a native descriptor's qualified name into the current arena,
+    /// producing the [`NativeName`] key it is registered under. A monomorphic
+    /// descriptor's type arguments are interned the same way the specializer
+    /// builds a call site's, so pointer identity holds at resolve time.
+    fn native_name(&self, descriptor: &NativeDescriptor) -> NativeName {
+        let module_name = IdentStr::new(descriptor.module).unwrap_or_else(|_| {
+            panic!(
+                "native module name `{}` is not a valid identifier",
+                descriptor.module
+            )
+        });
+        let function_name = IdentStr::new(descriptor.function).unwrap_or_else(|_| {
+            panic!(
+                "native function name `{}` is not a valid identifier",
+                descriptor.function
+            )
+        });
+        let module = self.module_id_of(&descriptor.address, module_name);
+        let function = self.identifier_of(function_name);
+        match descriptor.dispatch {
+            Dispatch::Polymorphic => NativeName::Polymorphic { module, function },
+            Dispatch::Monomorphic(ty_args) => {
+                let ty_args = match ty_args {
+                    TypeArgs::Empty => types::EMPTY_TYPE_LIST,
+                    TypeArgs::Singleton(ty) => self.type_list_of(std::slice::from_ref(ty)),
+                };
+                NativeName::Monomorphic {
+                    module,
+                    function,
+                    ty_args,
+                }
+            },
+        }
+    }
+}
+
 impl<'ctx> Interner for ExecutionGuard<'ctx> {
     fn type_param_of(&self, idx: u16) -> InternedType {
         let ty = self.global_arena.alloc(Type::TypeParam { idx });
@@ -998,6 +1121,11 @@ impl<'ctx> MaintenanceGuard<'ctx> {
             module_cache,
             descriptors,
             layouts,
+            // The descriptor list is family-independent, holds no arena
+            // pointers, and survives reset; the interned name table is rebuilt
+            // from it after the arena resets, so it must be cleared here.
+            native_descriptors: _,
+            native_table,
         } = self.ctx;
 
         identifiers.clear();
@@ -1007,6 +1135,7 @@ impl<'ctx> MaintenanceGuard<'ctx> {
         function_refs.clear();
         descriptors.reset();
         layouts.reset();
+        native_table.clear();
 
         // SAFETY: We are in maintenance phase, and therefore there are no
         // execution guards alive. Hence, there are no pointers to modules

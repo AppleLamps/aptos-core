@@ -6,7 +6,7 @@
 
 use crate::{
     compile::{compile, compile_move_path, compile_move_stdlib, SourceKind},
-    engine::RunResult,
+    engine::{test_native_descriptors, RunResult},
     extensions::{
         seed_extensions, test_user_transaction_context, TEST_CHAIN_ID, TEST_SCRIPT_HASH,
         TEST_SESSION_COUNTER, TEST_STATE_BYTES, TEST_STATE_ITEMS, TEST_TXN_HASH,
@@ -179,7 +179,7 @@ pub unsafe fn finalize_events_v2(
 /// rendered snapshot is verified against (or written to with `UPBL=1`) a
 /// `.exp` baseline alongside `test_path`.
 pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow::Result<()> {
-    let ctx = GlobalContext::with_num_execution_workers(1);
+    let ctx = GlobalContext::with_num_execution_workers_and_natives(1, test_native_descriptors());
     let guard = ctx.try_execution_context(0).unwrap();
 
     let runtime_env = RuntimeEnvironment::new(v1_native_table());

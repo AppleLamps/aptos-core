@@ -4,14 +4,25 @@
 //! Native function registry: a lookup table the VM uses to resolve a
 //! native function from either its fully-qualified name (during
 //! specialization) or its [`NativeIdx`] (at runtime dispatch).
+//!
+//! The registry is split into two aligned halves that share [`NativeIdx`]
+//! positions:
+//! - [`NativeNameTable`] maps arena-interned names to indices. It is
+//!   independent of the native context family, so it can live in the global
+//!   context and be rebuilt each arena epoch.
+//! - The function table (raw fn pointers, family-typed) lives with the runtime.
+//!
+//! Both halves are built from the same list of [`NativeDescriptor`]s in the
+//! same order, so a [`NativeIdx`] names the same native in each.
 
 use super::context::NativeContext;
 use crate::{
     interner::{InternedIdentifier, InternedModuleId},
     native::NativeStatus,
-    types::InternedTypeList,
+    types::{InternedType, InternedTypeList},
     VMResult,
 };
+use move_core_types::account_address::AccountAddress;
 use shared_dsa::UnorderedMap;
 use thiserror::Error;
 
@@ -20,13 +31,13 @@ use thiserror::Error;
 #[repr(transparent)]
 pub struct NativeIdx(pub u32);
 
-/// Key under which a native is registered in a [`NativeRegistry`].
+/// Key under which a native is registered in a [`NativeNameTable`].
 ///
 /// A native is either a template that serves every instantiation, or a body
 /// specialized to one concrete instantiation. The two variants let
 /// type-agnostic natives register once while type-sensitive natives register a
 /// separate body per concrete type. Resolution tries the monomorphic key first
-/// and falls back to the polymorphic one (see [`NativeRegistry::resolve`]).
+/// and falls back to the polymorphic one (see [`NativeNameTable::resolve`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NativeName {
     /// One implementation for all instantiations.
@@ -62,18 +73,67 @@ pub trait NativeContextFamily {
     type Of<'a>: NativeContext + 'a;
 }
 
-/// A native function pointer stored in a [`NativeRegistry`].
+/// A native function pointer stored in the runtime's function table.
 ///
-/// Note that it needs to be parametric over not just a single context type, but
-/// an entire family of context types ([`NativeContextFamily`]), parameterized over a
-/// lifetime (of the borrows of VM components like the gas meter, determined at
-/// individual native call sites).
+/// It is parametric over not just a single context type, but an entire family
+/// of context types ([`NativeContextFamily`]) indexed by a lifetime (the
+/// lifetime of the borrows of VM components like the gas meter, determined at
+/// individual native call sites). Without this, native functions could not
+/// share one table, since that would mandate a fixed lifetime.
 ///
-/// Without this, we cannot store native functions in a registry, which would
-/// otherwise mandate a fixed lifetime.
-pub type NativeFunction<F> = Box<
-    dyn for<'a> Fn(&<F as NativeContextFamily>::Of<'a>) -> VMResult<NativeStatus> + Send + Sync,
->;
+/// This is a plain `fn` pointer, not a boxed closure: the 85 native bodies are
+/// generic free functions (`fn native_x<C: NativeContext>(ctx: &C)`), and a
+/// small generic wrapper (see the `native_entry!` macro in `mono-move-natives`)
+/// coerces each to this higher-ranked pointer. Fn pointers are `Copy` and
+/// always `Send + Sync`.
+pub type NativeFunction<F> =
+    for<'a> fn(&<F as NativeContextFamily>::Of<'a>) -> VMResult<NativeStatus>;
+
+/// How a native is dispatched against a call's type arguments.
+///
+/// A native that serves every instantiation is [`Dispatch::Polymorphic`]; one
+/// specialized to a single concrete instantiation is [`Dispatch::Monomorphic`]
+/// and carries that instantiation's type arguments as [`TypeArgs`].
+///
+/// This lives here (not with the interned [`NativeName`] keys) because native
+/// descriptors are built statically, before any arena or [`InternedType`]
+/// exists.
+#[derive(Clone, Copy)]
+pub enum Dispatch {
+    Polymorphic,
+    Monomorphic(TypeArgs),
+}
+
+/// Type arguments of a monomorphic native. Monomorphic natives take zero or one
+/// type argument today; a future native needing more forces a new variant here
+/// rather than silently widening.
+///
+/// The single type argument is a `&'static InternedType`, which must be a
+/// canonical primitive constant (e.g. [`U64_TY`]). This bound is load-bearing:
+/// arena-interned types are recreated every epoch with fresh pointers, so an
+/// epoch-scoped `InternedType` must never enter a process-static descriptor
+/// table. Only the `from_static` primitive constants — whose pointers survive
+/// arena resets — are admissible. The name table converts a [`TypeArgs`] into an
+/// arena `InternedTypeList` when it is built, matching how the specializer
+/// builds a call site's type arguments so pointer identity holds.
+///
+/// [`U64_TY`]: crate::types::U64_TY
+#[derive(Clone, Copy)]
+pub enum TypeArgs {
+    Empty,
+    Singleton(&'static InternedType),
+}
+
+/// A family-independent description of one native registration: its qualified
+/// name parts and its dispatch kind. Building a [`NativeNameTable`] interns
+/// these into the current arena. The function pointer is stored separately (it
+/// is family-typed) and shares [`NativeIdx`] positions with this list.
+pub struct NativeDescriptor {
+    pub address: AccountAddress,
+    pub module: &'static str,
+    pub function: &'static str,
+    pub dispatch: Dispatch,
+}
 
 /// Resolves a native call to its [`NativeIdx`] from the callee's qualified name
 /// and the call's concrete type arguments.
@@ -107,67 +167,54 @@ pub enum NativeRegistryError {
     DuplicateName,
 }
 
-/// A registered native: its fully-qualified name and function pointer.
-struct NativeEntry<F: NativeContextFamily> {
-    name: NativeName,
-    func: NativeFunction<F>,
-}
-
-/// Lookup table of native functions, generic over a [`NativeContextFamily`] `F`.
-pub struct NativeRegistry<F: NativeContextFamily> {
-    entries: Vec<NativeEntry<F>>,
+/// Maps native names to their [`NativeIdx`] and back.
+///
+/// Independent of the native context family: it holds only arena-interned
+/// names, so it can live in the global context and be rebuilt each arena epoch.
+/// The parallel function table (family-typed) lives with the runtime; the two
+/// share [`NativeIdx`] positions and must be built from the same descriptor
+/// list in the same order.
+pub struct NativeNameTable {
+    /// Name registered at each [`NativeIdx`] (index = position).
+    names: Vec<NativeName>,
+    /// Reverse map used to resolve a name to its index.
     by_name: UnorderedMap<NativeName, NativeIdx>,
 }
 
-impl<F: NativeContextFamily> NativeRegistry<F> {
-    /// Creates an empty native registry.
+impl NativeNameTable {
+    /// Creates an empty name table.
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            names: Vec::new(),
             by_name: UnorderedMap::default(),
         }
     }
 
     /// Number of registered natives.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.names.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.names.is_empty()
     }
 
-    /// Register a native under the given fully-qualified name.
-    pub fn register(
-        &mut self,
-        name: NativeName,
-        func: NativeFunction<F>,
-    ) -> Result<NativeIdx, NativeRegistryError> {
+    /// Drops all registered names, leaving the table empty.
+    pub fn clear(&mut self) {
+        self.names.clear();
+        self.by_name.clear();
+    }
+
+    /// Appends a native name, assigning it the next [`NativeIdx`]. Fails if the
+    /// name is already registered.
+    pub fn push(&mut self, name: NativeName) -> Result<NativeIdx, NativeRegistryError> {
         if self.by_name.contains_key(&name) {
             return Err(NativeRegistryError::DuplicateName);
         }
-        let idx = NativeIdx(self.entries.len() as u32);
-        self.entries.push(NativeEntry { name, func });
+        let idx = NativeIdx(self.names.len() as u32);
+        self.names.push(name);
         self.by_name.insert(name, idx);
         Ok(idx)
-    }
-
-    /// Register many natives at once. Returns indices in input order;
-    /// short-circuits on the first error.
-    pub fn register_all<I>(&mut self, natives: I) -> Result<Vec<NativeIdx>, NativeRegistryError>
-    where
-        I: IntoIterator<Item = (NativeName, NativeFunction<F>)>,
-    {
-        natives
-            .into_iter()
-            .map(|(name, func)| self.register(name, func))
-            .collect()
-    }
-
-    /// Look up the function pointer for a [`NativeIdx`].
-    #[inline]
-    pub fn lookup_by_idx(&self, idx: NativeIdx) -> Option<&NativeFunction<F>> {
-        self.entries.get(idx.0 as usize).map(|entry| &entry.func)
     }
 
     /// The module of the native registered at [`NativeIdx`].
@@ -177,7 +224,7 @@ impl<F: NativeContextFamily> NativeRegistry<F> {
 
     /// The fully-qualified name of the native registered at [`NativeIdx`].
     pub fn name_by_idx(&self, idx: NativeIdx) -> Option<NativeName> {
-        self.entries.get(idx.0 as usize).map(|entry| entry.name)
+        self.names.get(idx.0 as usize).copied()
     }
 
     /// Look up the [`NativeIdx`] of a fully-qualified name.
@@ -186,13 +233,13 @@ impl<F: NativeContextFamily> NativeRegistry<F> {
     }
 }
 
-impl<F: NativeContextFamily> Default for NativeRegistry<F> {
+impl Default for NativeNameTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<F: NativeContextFamily> NativeResolver for NativeRegistry<F> {
+impl NativeResolver for NativeNameTable {
     /// Resolves the monomorphic registration for `ty_args` if one exists,
     /// otherwise falls back to a polymorphic (template) registration.
     fn resolve(

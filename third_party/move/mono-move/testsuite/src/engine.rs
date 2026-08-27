@@ -9,9 +9,9 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Result};
 use mono_move_core::{
-    native::{NativeExtensions, NativeName, NoNatives},
+    native::{NativeDescriptor, NativeExtensions, NoNatives},
     types::EMPTY_TYPE_LIST,
-    Function, GasMeter, Interner, NoResourceProvider,
+    Function, GasMeter, NoResourceProvider,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
@@ -19,15 +19,17 @@ use mono_move_natives::{
     make_all_bls12381_test_natives, make_all_ed25519_test_natives,
     make_all_multi_ed25519_test_natives, make_all_production_natives,
     make_all_ristretto255_scalar_test_natives, make_all_test_natives, make_all_unit_test_natives,
-    Dispatch,
+    native_descriptors, NativeEntry,
 };
 use mono_move_runtime::{
-    InterpreterContext, ProductionContextFamily, ProductionNativeRegistry, RuntimeStatus,
+    InterpreterContext, ProductionContextFamily, ProductionNativeFunction,
+    ProductionNativeRegistry, RuntimeStatus,
 };
 use move_core_types::{
     account_address::AccountAddress, identifier::IdentStr, vm_status::AbortLocation,
 };
 use specializer::ModuleIR;
+use std::sync::LazyLock;
 
 /// Gas budget for engine runs. Effectively unbounded.
 const GAS_BUDGET: u64 = u64::MAX;
@@ -115,38 +117,45 @@ impl<'guard> MonoRunner<'guard> {
     }
 }
 
-/// Build the native registry mono-move executes against: the synthetic test
-/// natives plus the real production natives, keyed by interned name.
-pub fn build_natives(guard: &ExecutionGuard<'_>) -> ProductionNativeRegistry {
-    let mut natives = ProductionNativeRegistry::new();
+/// The full native set the testsuite runs against: the synthetic test natives
+/// plus the real production natives. Built once for the process; entry order
+/// defines the canonical [`NativeIdx`], shared with the name table the global
+/// context builds from [`test_native_descriptors`].
+///
+/// [`NativeIdx`]: mono_move_core::native::NativeIdx
+static ALL_NATIVES: LazyLock<Vec<NativeEntry<ProductionContextFamily>>> =
+    LazyLock::new(all_native_entries);
+
+/// The raw fn pointers of [`ALL_NATIVES`], in the same order. This is the
+/// function half of the registry view; the interned name half lives in the
+/// global context.
+static ALL_NATIVE_FUNCS: LazyLock<Vec<ProductionNativeFunction>> =
+    LazyLock::new(|| ALL_NATIVES.iter().map(|entry| entry.func).collect());
+
+fn all_native_entries() -> Vec<NativeEntry<ProductionContextFamily>> {
+    let mut natives = make_all_test_natives::<ProductionContextFamily>();
+    natives.extend(make_all_unit_test_natives::<ProductionContextFamily>());
+    natives.extend(make_all_ed25519_test_natives::<ProductionContextFamily>());
+    natives.extend(make_all_multi_ed25519_test_natives::<ProductionContextFamily>());
+    natives.extend(make_all_bls12381_test_natives::<ProductionContextFamily>());
+    natives.extend(make_all_ristretto255_scalar_test_natives::<
+        ProductionContextFamily,
+    >());
+    natives.extend(make_all_production_natives::<ProductionContextFamily>());
     natives
-        .register_all(
-            make_all_test_natives::<ProductionContextFamily>()
-                .into_iter()
-                .chain(make_all_unit_test_natives::<ProductionContextFamily>())
-                .chain(make_all_ed25519_test_natives::<ProductionContextFamily>())
-                .chain(make_all_multi_ed25519_test_natives::<ProductionContextFamily>())
-                .chain(make_all_bls12381_test_natives::<ProductionContextFamily>())
-                .chain(make_all_ristretto255_scalar_test_natives::<
-                    ProductionContextFamily,
-                >())
-                .chain(make_all_production_natives::<ProductionContextFamily>())
-                .map(|(addr, module, function, dispatch, func)| {
-                    let module = guard.module_id_of(&addr, &module);
-                    let function = guard.identifier_of(&function);
-                    let name = match dispatch {
-                        Dispatch::Polymorphic => NativeName::Polymorphic { module, function },
-                        Dispatch::Monomorphic(ty_args) => NativeName::Monomorphic {
-                            module,
-                            function,
-                            ty_args: guard.type_list_of(ty_args),
-                        },
-                    };
-                    (name, func)
-                }),
-        )
-        .expect("natives have unique qualified names");
-    natives
+}
+
+/// Descriptors for the testsuite native set. Passed to [`GlobalContext`] at
+/// construction so it builds the name table aligned with [`ALL_NATIVES`].
+pub fn test_native_descriptors() -> Vec<NativeDescriptor> {
+    native_descriptors(&ALL_NATIVES)
+}
+
+/// The native registry mono-move executes against: the process-wide function
+/// table paired with the guard's per-epoch interned name table. The guard's
+/// global context must have been built with [`test_native_descriptors`].
+pub fn build_natives<'a>(guard: &'a ExecutionGuard<'_>) -> ProductionNativeRegistry<'a> {
+    ProductionNativeRegistry::view(&ALL_NATIVE_FUNCS, guard.native_table())
 }
 
 /// Build the loader/native/interpreter stack over an existing guard and module
@@ -263,7 +272,7 @@ pub fn with_loaded_mono_function<R>(
     body: impl FnOnce(&mut MonoRunner<'_>) -> R,
 ) -> Result<R> {
     let modules = compile(source, kind)?;
-    let ctx = GlobalContext::with_num_execution_workers(1);
+    let ctx = GlobalContext::with_num_execution_workers_and_natives(1, test_native_descriptors());
     let guard = ctx
         .try_execution_context(0)
         .ok_or_else(|| anyhow!("failed to acquire execution guard 0"))?;

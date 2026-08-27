@@ -35,7 +35,7 @@ fn call_indirect_triggers_lazy_module_load() {
     // -- Build the global context and lazy loader ------------------------
     let ctx = GlobalContext::with_num_execution_workers(1);
     let guard = ctx.try_execution_context(0).unwrap();
-    let natives = ProductionNativeRegistry::new();
+    let natives = ProductionNativeRegistry::empty();
     let loader = Loader::new_with_policy(
         &guard,
         &module_provider,

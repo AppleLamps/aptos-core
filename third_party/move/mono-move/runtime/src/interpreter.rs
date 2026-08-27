@@ -227,12 +227,12 @@ pub struct InterpreterContext<'guard> {
     /// Read-set of the modules loaded by this transaction.
     read_set: ModuleReadSet<'guard>,
     pub(crate) gas_meter: GasMeter,
-    // TODO(cleanup): Move the native registry off the per-transaction context
-    // and onto a long-lived owner (e.g. the global context).
-    //
-    // TODO(correctness): Enforce that `natives` here and the `NativeResolver`
-    // passed to `loader` are the same instance.
-    natives: &'guard ProductionNativeRegistry,
+    // A cheap borrowed view: a process-wide function table plus the global
+    // context's per-epoch name table. The `NativeResolver` the loader
+    // specializes against and this view must be the same registry, so a baked
+    // `NativeIdx` indexes the intended native; callers build one view and pass
+    // it to both the loader (as `&dyn NativeResolver`) and here.
+    natives: &'guard ProductionNativeRegistry<'guard>,
     /// Per-transaction native extensions, shared across native calls.
     pub(crate) extensions: NativeExtensions,
     resource_provider: &'guard dyn ResourceProvider,
@@ -259,7 +259,7 @@ impl<'guard> InterpreterContext<'guard> {
         read_set: ModuleReadSet<'guard>,
         gas_meter: GasMeter,
         resource_provider: &'guard dyn ResourceProvider,
-        natives: &'guard ProductionNativeRegistry,
+        natives: &'guard ProductionNativeRegistry<'guard>,
         entry: &Function,
     ) -> Self {
         Self::with_heap_size(
@@ -283,7 +283,7 @@ impl<'guard> InterpreterContext<'guard> {
         read_set: ModuleReadSet<'guard>,
         gas_meter: GasMeter,
         resource_provider: &'guard dyn ResourceProvider,
-        natives: &'guard ProductionNativeRegistry,
+        natives: &'guard ProductionNativeRegistry<'guard>,
         entry: &Function,
         heap_size: usize,
     ) -> Self {
@@ -330,7 +330,7 @@ impl<'guard> InterpreterContext<'guard> {
         loader: Loader<'guard, 'guard>,
         gas_meter: GasMeter,
         resource_provider: &'guard dyn ResourceProvider,
-        natives: &'guard ProductionNativeRegistry,
+        natives: &'guard ProductionNativeRegistry<'guard>,
     ) -> Self {
         let stack = MemoryRegion::new_zeroed(DEFAULT_STACK_SIZE);
         let base = stack.as_ptr();

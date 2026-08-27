@@ -19,13 +19,16 @@ use aptos_types::{
 };
 use aptos_vm_environment::environment::AptosEnvironment;
 use mono_move_aptos_state_view_providers::{StateViewModuleProvider, StateViewResourceProvider};
-use mono_move_aptos_transaction_executor::{production_natives, AptosTransactionExecutor};
+use mono_move_aptos_transaction_executor::{
+    production_native_descriptors, production_natives, AptosTransactionExecutor,
+};
 use mono_move_global_context::GlobalContext;
 
 pub fn run(input: &BenchmarkInput, timing: &TimingConfig) -> Result<BenchmarkRun> {
     let state_view = input.state.as_ref();
 
-    let ctx = GlobalContext::with_num_execution_workers(1);
+    let ctx =
+        GlobalContext::with_num_execution_workers_and_natives(1, production_native_descriptors());
     let guard = ctx
         .try_execution_context(0)
         .ok_or_else(|| anyhow!("failed to acquire MonoMove execution guard"))?;

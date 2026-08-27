@@ -20,14 +20,14 @@ use crate::{
     types::{META_SAVED_FP_OFFSET, META_SAVED_FUNC_PTR_OFFSET, VEC_DATA_OFFSET, VEC_LENGTH_OFFSET},
 };
 use mono_move_core::{
-    interner::InternedModuleId,
+    interner::{InternedIdentifier, InternedModuleId},
     native::{
         native_invariant_violation, Boxed, NativeABI, NativeContext, NativeContextFamily,
-        NativeExtension, NativeExtensions, NativeFunction, NativeRegistry, Opaque, Ref, RootPool,
-        TableHandle, VMValue, Vector,
+        NativeExtension, NativeExtensions, NativeFunction, NativeIdx, NativeName, NativeNameTable,
+        NativeResolver, Opaque, Ref, RootPool, TableHandle, VMValue, Vector,
     },
     storage::resource_provider::InMemoryStorageKey,
-    types::InternedType,
+    types::{InternedType, InternedTypeList},
     DescriptorId, DescriptorProvider, ExecutionErrorKind, Function, GasMeter, LayoutProvider,
     ResourceProvider, VMResult, ENUM_DATA_OFFSET, FRAME_METADATA_SIZE, OBJECT_HEADER_SIZE,
     TRIVIAL_DESCRIPTOR_ID,
@@ -37,6 +37,7 @@ use std::{
     cell::{Cell, RefMut, UnsafeCell},
     cmp::Ordering,
     ptr::NonNull,
+    sync::LazyLock,
 };
 
 /// Concrete [`NativeContext`] used by the production runtime.
@@ -799,8 +800,79 @@ impl NativeContextFamily for ProductionContextFamily {
     type Of<'a> = ProductionNativeContext<'a>;
 }
 
-/// Shorthand for the [`NativeRegistry`] used by the production VM.
-pub type ProductionNativeRegistry = NativeRegistry<ProductionContextFamily>;
-
 /// Shorthand for the [`NativeFunction`] used by the production VM.
 pub type ProductionNativeFunction = NativeFunction<ProductionContextFamily>;
+
+/// The empty name table backing [`ProductionNativeRegistry::empty`].
+static EMPTY_NATIVE_NAME_TABLE: LazyLock<NativeNameTable> = LazyLock::new(NativeNameTable::new);
+
+/// Borrowed view of the production native registry: a function table (raw fn
+/// pointers, family-typed) paired with the arena-interned name table.
+///
+/// The two halves share [`NativeIdx`] positions. `resolve` (used by the loader
+/// at specialization time) delegates to the name table; `lookup_by_idx` /
+/// `module_by_idx` / `len` (used by the interpreter at runtime) read the
+/// function table and the name table. Building it is two pointer copies — no
+/// allocation, no interning — so it is cheap to construct per executor.
+#[derive(Clone, Copy)]
+pub struct ProductionNativeRegistry<'a> {
+    funcs: &'a [ProductionNativeFunction],
+    names: &'a NativeNameTable,
+}
+
+impl<'a> ProductionNativeRegistry<'a> {
+    /// Builds a view over a function table and its aligned name table. Both
+    /// must be derived from the same descriptor list in the same order, so a
+    /// [`NativeIdx`] names the same native in each.
+    pub fn view(funcs: &'a [ProductionNativeFunction], names: &'a NativeNameTable) -> Self {
+        debug_assert_eq!(
+            funcs.len(),
+            names.len(),
+            "native function table and name table must be aligned by index"
+        );
+        Self { funcs, names }
+    }
+
+    /// Number of registered natives.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Looks up the function pointer for a [`NativeIdx`].
+    #[inline]
+    pub fn lookup_by_idx(&self, idx: NativeIdx) -> Option<ProductionNativeFunction> {
+        self.funcs.get(idx.0 as usize).copied()
+    }
+
+    /// The module of the native registered at [`NativeIdx`].
+    pub fn module_by_idx(&self, idx: NativeIdx) -> Option<InternedModuleId> {
+        self.names.module_by_idx(idx)
+    }
+
+    /// The fully-qualified name of the native registered at [`NativeIdx`].
+    pub fn name_by_idx(&self, idx: NativeIdx) -> Option<NativeName> {
+        self.names.name_by_idx(idx)
+    }
+}
+
+impl ProductionNativeRegistry<'static> {
+    /// A view with no natives, for tests and drivers that resolve nothing.
+    pub fn empty() -> Self {
+        Self::view(&[], &EMPTY_NATIVE_NAME_TABLE)
+    }
+}
+
+impl<'a> NativeResolver for ProductionNativeRegistry<'a> {
+    fn resolve(
+        &self,
+        module: InternedModuleId,
+        function: InternedIdentifier,
+        ty_args: InternedTypeList,
+    ) -> Option<NativeIdx> {
+        self.names.resolve(module, function, ty_args)
+    }
+}

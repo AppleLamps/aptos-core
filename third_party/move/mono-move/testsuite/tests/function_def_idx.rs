@@ -11,7 +11,10 @@ use mono_move_core::{
 use mono_move_global_context::GlobalContext;
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
 use mono_move_runtime::ProductionNativeRegistry;
-use mono_move_testsuite::{engine::build_natives, InMemoryModuleProvider};
+use mono_move_testsuite::{
+    engine::{build_natives, test_native_descriptors},
+    InMemoryModuleProvider,
+};
 use move_binary_format::access::ModuleAccess;
 use move_core_types::{account_address::AccountAddress, ident_str, identifier::IdentStr};
 
@@ -50,7 +53,7 @@ fn def_idx_stamped_and_resolvable_by_name() {
     let guard = ctx
         .try_execution_context(0)
         .expect("worker 0 execution context must be available");
-    let natives = ProductionNativeRegistry::new();
+    let natives = ProductionNativeRegistry::empty();
     let loader = Loader::new_with_policy(
         &guard,
         &module_provider,
@@ -95,7 +98,7 @@ fn def_idx_stamped_and_resolvable_by_name() {
 
 #[test]
 fn registry_name_by_idx_round_trips() {
-    let ctx = GlobalContext::with_num_execution_workers(1);
+    let ctx = GlobalContext::with_num_execution_workers_and_natives(1, test_native_descriptors());
     let guard = ctx
         .try_execution_context(0)
         .expect("worker 0 execution context must be available");

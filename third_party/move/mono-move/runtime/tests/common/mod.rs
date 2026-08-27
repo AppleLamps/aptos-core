@@ -27,7 +27,7 @@ pub fn with_test_interpreter<R>(
     let guard = ctx
         .try_execution_context(0)
         .expect("worker 0 arena is free in a fresh context");
-    let natives = ProductionNativeRegistry::new();
+    let natives = ProductionNativeRegistry::empty();
     let loader = Loader::new_with_policy(
         &guard,
         &NoModuleProvider,

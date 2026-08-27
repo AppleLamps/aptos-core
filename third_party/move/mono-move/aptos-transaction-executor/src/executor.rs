@@ -22,9 +22,9 @@ use mono_move_runtime::ProductionNativeRegistry;
 /// `system_txns`.
 pub struct AptosTransactionExecutor<'a> {
     pub(crate) guard: &'a ExecutionGuard<'a>,
-    // TODO(cleanup): We are considering moving the native registry into the GlobalContext.
-    // This parameter may disappear once it moves there.
-    pub(crate) natives: &'a ProductionNativeRegistry,
+    /// A borrowed view over the process-wide native function table and the
+    /// guard's per-epoch interned name table. Cheap to build per executor.
+    pub(crate) natives: &'a ProductionNativeRegistry<'a>,
     pub(crate) module_provider: &'a dyn ModuleProvider,
     pub(crate) data_provider: &'a dyn ResourceProvider,
     /// The on-chain configs (features, gas schedule) at the current state.
@@ -45,7 +45,7 @@ impl<'a> AptosTransactionExecutor<'a> {
     /// executors it creates.
     pub fn new(
         guard: &'a ExecutionGuard<'a>,
-        natives: &'a ProductionNativeRegistry,
+        natives: &'a ProductionNativeRegistry<'a>,
         module_provider: &'a dyn ModuleProvider,
         data_provider: &'a dyn ResourceProvider,
         env: &'a AptosEnvironment,

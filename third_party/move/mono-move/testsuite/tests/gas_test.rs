@@ -27,7 +27,7 @@ module 0x1::test {
 
     let ctx = GlobalContext::with_num_execution_workers(1);
     let guard = ctx.try_execution_context(0).unwrap();
-    let natives = ProductionNativeRegistry::new();
+    let natives = ProductionNativeRegistry::empty();
     let loader = Loader::new_with_policy(
         &guard,
         &provider,
@@ -78,7 +78,7 @@ fn test_out_of_gas_during_load() {
 
     let ctx = GlobalContext::with_num_execution_workers(1);
     let guard = ctx.try_execution_context(0).unwrap();
-    let natives = ProductionNativeRegistry::new();
+    let natives = ProductionNativeRegistry::empty();
     let loader = Loader::new_with_policy(
         &guard,
         &module_provider,

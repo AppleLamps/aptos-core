@@ -6,7 +6,9 @@
 //! gets wrong is a failure.
 
 use crate::{
-    engine::build_natives, extensions::seed_extensions, module_provider::InMemoryModuleProvider,
+    engine::{build_natives, test_native_descriptors},
+    extensions::seed_extensions,
+    module_provider::InMemoryModuleProvider,
     resource_provider::InMemoryResourceProvider,
 };
 use aptos_types::on_chain_config::{Features, OnChainConfig};
@@ -58,7 +60,7 @@ pub fn run_package_unit_tests(
         &mut std::io::sink(),
     )?;
 
-    let ctx = GlobalContext::with_num_execution_workers(1);
+    let ctx = GlobalContext::with_num_execution_workers_and_natives(1, test_native_descriptors());
     let guard = ctx.try_execution_context(0).expect("worker 0 is free");
     let natives = build_natives(&guard);
 
@@ -120,7 +122,7 @@ fn run_test(
     guard: &ExecutionGuard<'_>,
     module_provider: &InMemoryModuleProvider,
     resource_provider: &InMemoryResourceProvider<'_, '_>,
-    natives: &ProductionNativeRegistry,
+    natives: &ProductionNativeRegistry<'_>,
     module_id: &ModuleId,
     test: &TestCase,
 ) -> TestOutcome {
@@ -142,7 +144,7 @@ fn run_test(
 
 fn execute(
     guard: &ExecutionGuard<'_>,
-    natives: &ProductionNativeRegistry,
+    natives: &ProductionNativeRegistry<'_>,
     module_provider: &InMemoryModuleProvider,
     resource_provider: &InMemoryResourceProvider<'_, '_>,
     module_id: &ModuleId,
