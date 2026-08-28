@@ -157,3 +157,26 @@ Status vocabulary: confirmed | rejected | duplicate | out of scope | unresolved.
 - Remaining `create_collection_address` confusion after rename (mint-by-name, by design).
 - JWK / chunky-DKG validator-txn verification (Byzantine validator, in-scope).
 - Unmetered natives adjacent to #20433 (deserialize value-nodes missing; serialize is metered).
+
+---
+
+## CAND-012 — Chunky DKG `encryption_key` is not bound into the quorum signature; check is fail-open without `DIGEST_KEY`
+
+- **Status:** unresolved (real binding gap; mainnet enablement and operator-config assumptions not proven)
+- **Files:**
+  - `types/src/validator_txn.rs` (`ChunkyDKGResult` verify is `Ok(())` TODO)
+  - `aptos-move/aptos-vm/src/validator_txns/chunky_dkg.rs` (`process_chunky_dkg_result_inner`)
+  - `types/src/dkg/chunky_dkg.rs` (`CertifiedChunkyDKGOutput`, `DIGEST_KEY`)
+  - `aptos-move/framework/aptos-framework/sources/reconfiguration_with_dkg.move` (`finish_with_chunky_dkg_result` → `decryption::set_for_next_epoch`)
+- **Reachability:** `OnChainChunkyDKGConfig::default_for_genesis()` is **V1 enabled**. Live mainnet `ChunkyDKGConfig` was not queried. `enabled()` is false if the resource is missing or `ConfigOff`. Encrypted transactions are in `FeatureFlag::default_features()` but smoke tests still governance-enable them. Default `consensus.digest_key_blob_path` is `None`; comment says required for validators on non-test chains; missing file or failed read yields `DIGEST_KEY = None` (fail-open).
+- **Attacker:** a proposer of `ValidatorTransaction::ChunkyDKGResult` who has a quorum-certified `AggregatedSubtranscript` (or is aggregating honest dealer signatures) and substitutes a different `encryption_key` vector.
+- **Invariant:** the epoch decryption key installed on-chain must be the key derived from the quorum-certified transcript.
+- **Sequence:**
+  1. Quorum signs `AggregatedSubtranscript` (`dealer_epoch`, `subtranscript`, `dealer_bitmask`). `encryption_key` is a sibling field on `CertifiedChunkyDKGOutput`, not hashed into that signature.
+  2. `verify_multi_signatures(&trx, &signature)` does not cover `encryption_key`.
+  3. If `DIGEST_KEY` is `Some`, derived bytes are compared and a mismatch is discarded.
+  4. If `DIGEST_KEY` is `None` (default path / fullnode / failed blob read), the check is skipped and Move still runs `decryption::set_for_next_epoch(next_epoch, encryption_key)`.
+  5. Mixed validator configs (some with blob, some without) would Execute vs Discard the same vtxn.
+- **Expected impact if reachable:** wrong next-epoch decryption key (encrypted-txn decryption failure / liveness on that path); or execution divergence if honest validators disagree on whether the blob is loaded.
+- **Why not confirmed:** (1) live mainnet may still have chunky DKG Off; (2) triage may treat missing `digest_key_blob_path` as operator error; (3) no local PoC yet that drives `process_chunky_dkg_result` with a substituted key.
+- **Next:** write a unit/e2e harness that quorum-signs a transcript, attaches a mismatched `encryption_key`, and asserts acceptance when `DIGEST_KEY` is unset vs rejection when set. Confirm whether mainnet genesis/upgrade left `ChunkyDKGConfig` Off.

@@ -26,6 +26,7 @@ Last updated: 2026-08-28 (session 3)
 | CAND-009 | SipHash nonce buckets nondeterministic. Fixed zero keys. | No |
 | CAND-010 | `from_bytes` signer forgery. Deserialize rejected. | No |
 | CAND-011 | Fee-payer omitted from duplicate-signer check. Not an entry signer. | No |
+| CAND-012 | Chunky DKG encryption_key unbound from quorum sig; DIGEST_KEY fail-open. Unresolved. | Not yet |
 
 ## CAND-007 notes
 
@@ -35,12 +36,19 @@ Last updated: 2026-08-28 (session 3)
 - No missed function vs #20070 found (`upsert_ed25519_backup_key_and_encrypt_dk` inherits the inner call). No other in-scope `signature_verify_strict_t` proof challenges besides `account.move`.
 - e2e result: 3 passed, 0 failed, 9.09s. Filter `replayable_after_revoke` matches all three tests.
 
+## CAND-012 notes
+
+- Signed object is `AggregatedSubtranscript`. Claimed `encryption_key` is a parallel field.
+- Binding check runs only when `DIGEST_KEY.as_ref()` is `Some`. Default config path is `None`. File read errors return `None`.
+- Genesis default enables chunky DKG (`default_for_genesis` = V1). Live mainnet bitset unknown.
+- `ValidatorTransaction::verify` for `ChunkyDKGResult` is an explicit TODO no-op (JWK update verify is also a no-op; real checks are at execution).
+
 ## Highest-value remaining unknown hunt
 
 1. Bytecode verifier vs interpreter on function values / enums (generate bytecode).
 2. Encrypted-txn epoch hint vs ciphertext binding (only if feature is/will be enabled).
 3. State proofs / accumulator / waypoint ratchet.
-4. JWK / chunky-DKG validator-txn verification.
+4. Finish CAND-012 PoC (mismatched encryption_key with DIGEST_KEY unset vs set).
 5. Incomplete-fix variants of #20335 beyond commit-vote (QC/order-vote already keyed by full LedgerInfo).
 6. Unmetered natives adjacent to #20433.
 
@@ -51,3 +59,4 @@ Last updated: 2026-08-28 (session 3)
 - CAND-003 as-is (public #20433)
 - CAND-007 as-is (public #20070)
 - DAG / pepper / AA / permissioned signer
+- CAND-012 as-is until enablement + PoC (do not pay the fee yet)
