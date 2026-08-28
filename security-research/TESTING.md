@@ -1,0 +1,45 @@
+# Testing Log
+
+## Environment
+
+```
+rustc 1.94.1 (e408947bf 2026-03-25)
+cargo 1.94.1 (29ea6fb6a 2026-03-24)
+lld installed via apt (lld-18) after initial link failure: clang: error: invalid linker name in argument '-fuse-ld=lld'
+```
+
+Worktree: `/tmp/aptos-mainnet` @ `e9051e97994eb73b18c185268953efa68586f9fa`
+
+## Commands
+
+### Identity
+
+```
+git status --short          # clean
+git rev-parse HEAD          # workspace main 2654ba22b4...
+git ls-remote --heads origin mainnet
+# e9051e97994eb73b18c185268953efa68586f9fa
+git ls-remote --heads https://github.com/aptos-labs/aptos-core.git mainnet
+# same hash
+```
+
+### CAND-001 PoC (completed)
+
+Patch: `security-research/poc/cross_message_signature_poison.patch`
+
+```
+cd /tmp/aptos-mainnet
+cargo test -p aptos-types --lib cross_message_signature_does_not_poison_aggregation -- --nocapture
+```
+
+Result on `e9051e9799` (vulnerable polarity): **ok** (poisoned aggregate returned, does not verify; honest-only aggregate does).
+
+First polarity (asserting the *fixed* equality): **FAILED** with bitmask `[252]` vs `[248]`.
+
+Linker prerequisites in this environment: `apt install lld libssl-dev pkg-config`.
+
+### Not yet run
+
+- `cargo test -p aptos-consensus buffer_item`
+- Framework royalty test from #20385 against this tree (would fail before the one-line `royalty()` fix)
+- e2e-move-tests for closures / enum tags / serialize_effects (already present as regressions for patched bugs)
