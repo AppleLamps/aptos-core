@@ -19,6 +19,7 @@ Analysis of Aptos core at mainnet commit `e9051e97994eb73b18c185268953efa68586f9
 - Authenticator variants (Ed25519, MultiEd25519, secp256k1, secp256r1/WebAuthn, keyless, SLH-DSA, abstract/AA) bind to chain ID, sequence/nonce, and payload.
 - AIP-104 abstract authenticators are out of scope.
 - Mempool validation must not accept a transaction that execution will treat as a different authenticated action.
+- Framework proofs that embed `Account.sequence_number` (capability offers, key rotation, `create_with_existing_account`) assume the proof-bearing account's sequence number advances in the same execution. Orderless transactions increment nothing; multisig inner payloads increment only the outer submitter; `create_with_existing_account` is submitted by a third party. `main` #20070 adds `assert_seq_num_proof_replay_protected`; this commit has no such guard.
 
 ## Consensus (in-scope Jolteon/pipeline path)
 

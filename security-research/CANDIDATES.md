@@ -83,12 +83,41 @@ Status vocabulary: confirmed | rejected | duplicate | out of scope | unresolved.
 
 ---
 
+## CAND-007 — Sequence-number proofs remain replayable in orderless txns and multisig inner payloads
+
+- **Status:** PoC written; compile/run in progress on mainnet commit. **Likely duplicate** of public `main` PR #20070 — do not submit as-is unless a variant that PR missed is proven.
+- **Files:** `aptos-move/framework/aptos-framework/sources/account/account.move` (`offer_signer_capability`, `offer_rotation_capability`, `rotate_authentication_key`, `rotate_authentication_key_with_rotation_capability`, `upsert_ed25519_backup_key_on_keyless_account`); `aptos-move/framework/aptos-framework/sources/multisig_account.move` (`create_with_existing_account`, `create_with_existing_account_and_revoke_auth_key`). No `assert_seq_num_proof_replay_protected` on this commit. `transaction_context::is_orderless_txn` / `is_multisig_payload_txn` do not exist here.
+- **Reachability:**
+  - Multisig accounts: enabled on mainnet for years (`MULTISIG_ACCOUNTS`). Inner payload execution does not increment the proof-bearing account's sequence number. This path does **not** require orderless.
+  - Orderless: `ORDERLESS_TRANSACTIONS` and `TRANSACTION_PAYLOAD_V2` are in `FeatureFlag::default_features()` (genesis/test default). Live mainnet bitset was not queried (no public-network testing). Treat orderless as in-scope only if governance-enabled or scheduled.
+  - `create_with_existing_account` is callable by **any** sender holding a signed creation message; the target account's sequence number is used as the nonce and is not incremented by a third-party submitter even for sequenced txns.
+- **Attacker:**
+  - Orderless offer/rotate: the proof-bearing account (or anyone who can get it to submit another orderless txn containing the captured proof bytes) after a revoke. Intended invariant is single-use proofs (TOCTOU defense).
+  - Multisig inner payload: a multisig owner who captured a proof can re-install a revoked capability offer without a new signature from the original key, because the inner payload does not consume the embedded sequence number.
+  - `create_with_existing_account`: anyone holding Alice's signed migration message. Alice cannot invalidate it with orderless activity; only a sequenced txn from Alice (or a successful conversion) consumes or races the nonce.
+- **Invariant:** a signed proof that embeds `sequence_number` is single-use because the submitting execution context must advance that account's sequence number.
+- **Sequence (multisig, no orderless required):**
+  1. Alice migrates her account to a 1-of-1 multisig with Bob as owner (`create_with_existing_account_call`).
+  2. Alice signs `RotationCapabilityOfferProofChallengeV2` at her current sequence number.
+  3. Bob executes `offer_rotation_capability` as a multisig inner payload. Offer is stored. Alice's sequence number is unchanged.
+  4. Bob revokes the offer via another inner payload. Sequence number still unchanged.
+  5. Bob replays the **same** signed proof as an inner payload. Offer is restored without a new signature from Alice.
+- **Expected impact:** unauthorized restoration of rotation/signer capability offers (and related key-rotation proofs) after revoke; leaked `create_with_existing_account` messages stay live. High if orderless or the unprivileged create-with-existing path is live; otherwise still High for the multisig-inner path on accounts that have been migrated.
+- **Test:** `security-research/poc/orderless_signer_capability_replay.patch` applied on the mainnet worktree.
+  - `orderless_signer_capability_proof_is_replayable_after_revoke`
+  - `sequenced_signer_capability_proof_is_not_replayable_after_revoke` (negative control)
+  - `multisig_payload_rotation_capability_proof_is_replayable_after_revoke`
+- **Duplicate analysis:** `[framework] Reject seq-number proofs in orderless and inner-multisig contexts` (#20070 / `cc09f4c5f6`) merged to `main`, **not** present on in-scope `mainnet` or `aptos-release-v1.48`. Functions guarded on `main` match the list above. No missed function found on this pass (`upsert_ed25519_backup_key_and_encrypt_dk` calls the guarded `upsert_ed25519_backup_key_on_keyless_account`).
+- **Next:** finish e2e run; hunt a variant #20070 did not close; do not recommend the $100 fee for this candidate as-is.
+
+---
+
 ## Active next targets (not yet ticketed)
 
 - Bytecode verifier vs interpreter disagreement on function values / enums (generate bytecode, not source).
-- Dispatchable FA hook registration / type-compatibility native.
-- Orderless replay-protection nonce reuse if the feature is governance-enabled.
-- Encrypted-txn decryption remaining Retry / epoch-end paths (feature-gated).
+- Dispatchable FA hook registration / type-compatibility native (signature check at register vs call; module upgrade).
+- Encrypted-txn `encryption_epoch` is a hint, not a cryptographic commitment — remaining Retry / epoch-end paths (feature-gated).
 - State-proof / accumulator boundary cases.
-- Multi-agent / fee-payer authenticator duplication.
+- Named-object seed delimiter injection (`collection::name` vs `collection::name + b"::" + token::name`); `create_named_object` aborts on collision (`EOBJECT_EXISTS`) — griefing, likely Low / known design.
+- Multi-agent / fee-payer authenticator: `contains_duplicate_signers` does not include the fee-payer address.
 - Remaining `create_collection_address` confusion after rename (mint-by-name).

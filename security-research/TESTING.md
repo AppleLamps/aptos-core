@@ -38,6 +38,20 @@ First polarity (asserting the *fixed* equality): **FAILED** with bitmask `[252]`
 
 Linker prerequisites in this environment: `apt install lld libssl-dev pkg-config`.
 
+### CAND-007 PoC (compile in progress)
+
+Patch: `security-research/poc/orderless_signer_capability_replay.patch`
+
+```
+cd /tmp/aptos-mainnet
+cargo test -p e2e-move-tests --lib orderless_signer_capability_proof_is_replayable_after_revoke -- --nocapture
+cargo test -p e2e-move-tests --lib sequenced_signer_capability_proof_is_not_replayable_after_revoke -- --nocapture
+cargo test -p e2e-move-tests --lib multisig_payload_rotation_capability_proof_is_replayable_after_revoke -- --nocapture
+```
+
+Expected on this commit (vulnerable polarity): all three `ok`.
+Expected on `main` after #20070: orderless and multisig tests abort with `ESEQ_NUM_PROOF_REPLAYABLE_CONTEXT`; sequenced negative control still rejects replay.
+
 ### Not yet run
 
 - `cargo test -p aptos-consensus buffer_item`

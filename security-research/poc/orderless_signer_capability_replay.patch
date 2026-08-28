@@ -1,0 +1,312 @@
+diff --git a/aptos-move/e2e-move-tests/src/tests/offer_signer_capability.rs b/aptos-move/e2e-move-tests/src/tests/offer_signer_capability.rs
+index 86a716ce50..6d6c2199ea 100644
+--- a/aptos-move/e2e-move-tests/src/tests/offer_signer_capability.rs
++++ b/aptos-move/e2e-move-tests/src/tests/offer_signer_capability.rs
+@@ -4,11 +4,17 @@
+ use crate::{assert_success, MoveHarness};
+ use aptos_cached_packages::aptos_stdlib;
+ use aptos_crypto::SigningKey;
++use aptos_language_e2e_tests::account::Account;
+ use aptos_types::{
+     account_address::AccountAddress,
+     account_config::{AccountResource, CORE_CODE_ADDRESS},
++    chain_id::ChainId,
++    transaction::{
++        EntryFunction, ExecutionStatus, MultisigTransactionPayload, TransactionExecutable,
++        TransactionExtraConfig, TransactionPayload, TransactionPayloadInner, TransactionStatus,
++    },
+ };
+-use move_core_types::parser::parse_struct_tag;
++use move_core_types::{ident_str, language_storage::ModuleId, parser::parse_struct_tag};
+ use serde::{Deserialize, Serialize};
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -98,3 +104,288 @@ fn sample_offer_signer_capability_v2_test_case_for_move() {
+         hex::encode(signature.to_bytes().as_slice())
+     );
+ }
++
++/// Orderless transactions expire within
++/// `MAX_EXP_TIME_SECONDS_FOR_ORDERLESS_TXNS` (100s). Override the harness's
++/// default one-hour TTL.
++fn run_as_orderless_txn(
++    harness: &mut MoveHarness,
++    account: &Account,
++    payload: TransactionPayload,
++    nonce: u64,
++) -> TransactionStatus {
++    let executable = match payload {
++        TransactionPayload::EntryFunction(entry_fn) => {
++            TransactionExecutable::EntryFunction(entry_fn)
++        },
++        _ => panic!("expected an entry function payload"),
++    };
++    let payload = TransactionPayload::Payload(TransactionPayloadInner::V1 {
++        executable,
++        extra_config: TransactionExtraConfig::V1 {
++            multisig_address: None,
++            replay_protection_nonce: Some(nonce),
++        },
++    });
++    let expiration_secs = harness.executor.get_block_time_seconds() + 60;
++    let txn = harness
++        .create_transaction_without_sign(account, payload)
++        .ttl(expiration_secs)
++        .sign();
++    harness.run(txn)
++}
++
++fn account_resource() -> move_core_types::language_storage::StructTag {
++    parse_struct_tag("0x1::account::Account").unwrap()
++}
++
++/// CAND-007: a sequence-number proof remains valid across orderless
++/// offer → revoke → offer, because orderless transactions do not advance
++/// the proof-bearing account's sequence number.
++///
++/// Negative control: the same proof is rejected after a sequenced transaction
++/// consumes sequence number 0.
++#[test]
++fn orderless_signer_capability_proof_is_replayable_after_revoke() {
++    let mut harness = MoveHarness::new();
++    let alice = harness.new_account_with_key_pair();
++    let bob = harness.new_account_at(AccountAddress::from_hex_literal("0x345").unwrap());
++
++    let proof_struct = SignerCapabilityOfferProofChallengeV2 {
++        account_address: CORE_CODE_ADDRESS,
++        module_name: String::from("account"),
++        struct_name: String::from("SignerCapabilityOfferProofChallengeV2"),
++        sequence_number: 0,
++        source_address: *alice.address(),
++        recipient_address: *bob.address(),
++    };
++    let signature = alice
++        .privkey
++        .sign_arbitrary_message(&bcs::to_bytes(&proof_struct).unwrap());
++    let offer_payload = aptos_stdlib::account_offer_signer_capability(
++        signature.to_bytes().to_vec(),
++        0,
++        alice.pubkey.to_bytes(),
++        *bob.address(),
++    );
++
++    // 1. First orderless offer succeeds and does not consume Alice's sequence number.
++    assert_success!(run_as_orderless_txn(
++        &mut harness,
++        &alice,
++        offer_payload.clone(),
++        1
++    ));
++    let tag = account_resource();
++    let resource = harness
++        .read_resource::<AccountResource>(alice.address(), tag.clone())
++        .unwrap();
++    assert_eq!(resource.sequence_number(), 0, "orderless must not increment seq");
++    assert_eq!(resource.signer_capability_offer().unwrap(), *bob.address());
++
++    // 2. Orderless revoke clears the offer; sequence number is still 0.
++    assert_success!(run_as_orderless_txn(
++        &mut harness,
++        &alice,
++        aptos_stdlib::account_revoke_any_signer_capability(),
++        2
++    ));
++    let resource = harness
++        .read_resource::<AccountResource>(alice.address(), tag.clone())
++        .unwrap();
++    assert_eq!(resource.sequence_number(), 0);
++    assert!(resource.signer_capability_offer().is_none());
++
++    // 3. The original proof is accepted again — the seq-number nonce never advanced.
++    assert_success!(run_as_orderless_txn(&mut harness, &alice, offer_payload, 3));
++    let resource = harness
++        .read_resource::<AccountResource>(alice.address(), tag)
++        .unwrap();
++    assert_eq!(resource.sequence_number(), 0);
++    assert_eq!(resource.signer_capability_offer().unwrap(), *bob.address());
++}
++
++/// Negative control for CAND-007: a sequenced offer consumes sequence number 0,
++/// so the same proof cannot be replayed.
++#[test]
++fn sequenced_signer_capability_proof_is_not_replayable_after_revoke() {
++    let mut harness = MoveHarness::new();
++    let alice = harness.new_account_with_key_pair();
++    let bob = harness.new_account_at(AccountAddress::from_hex_literal("0x345").unwrap());
++
++    let proof_struct = SignerCapabilityOfferProofChallengeV2 {
++        account_address: CORE_CODE_ADDRESS,
++        module_name: String::from("account"),
++        struct_name: String::from("SignerCapabilityOfferProofChallengeV2"),
++        sequence_number: 0,
++        source_address: *alice.address(),
++        recipient_address: *bob.address(),
++    };
++    let signature = alice
++        .privkey
++        .sign_arbitrary_message(&bcs::to_bytes(&proof_struct).unwrap());
++    let offer_payload = aptos_stdlib::account_offer_signer_capability(
++        signature.to_bytes().to_vec(),
++        0,
++        alice.pubkey.to_bytes(),
++        *bob.address(),
++    );
++
++    assert_success!(harness.run_transaction_payload(&alice, offer_payload.clone()));
++    let tag = account_resource();
++    assert_eq!(
++        harness
++            .read_resource::<AccountResource>(alice.address(), tag.clone())
++            .unwrap()
++            .sequence_number(),
++        1
++    );
++
++    assert_success!(harness.run_transaction_payload(
++        &alice,
++        aptos_stdlib::account_revoke_any_signer_capability()
++    ));
++
++    let status = harness.run_transaction_payload(&alice, offer_payload);
++    match status {
++        TransactionStatus::Keep(ExecutionStatus::MoveAbort { .. }) => {},
++        other => panic!(
++            "expected the stale seq=0 proof to abort after a sequenced offer, got {:?}",
++            other
++        ),
++    }
++    assert!(harness
++        .read_resource::<AccountResource>(alice.address(), tag)
++        .unwrap()
++        .signer_capability_offer()
++        .is_none());
++}
++
++#[derive(Serialize, Deserialize)]
++struct RotationCapabilityOfferProofChallengeV2 {
++    account_address: AccountAddress,
++    module_name: String,
++    struct_name: String,
++    chain_id: u8,
++    sequence_number: u64,
++    source_address: AccountAddress,
++    recipient_address: AccountAddress,
++}
++
++const ED25519_SCHEME: u8 = 0;
++
++fn payload_entry_function(payload: TransactionPayload) -> EntryFunction {
++    match payload {
++        TransactionPayload::EntryFunction(entry_fn) => entry_fn,
++        _ => panic!("expected an entry function payload"),
++    }
++}
++
++fn execute_as_multisig_inner(
++    harness: &mut MoveHarness,
++    owner: &Account,
++    multisig: AccountAddress,
++    inner: EntryFunction,
++) {
++    let multisig_payload = MultisigTransactionPayload::EntryFunction(inner);
++    assert_success!(harness.run_transaction_payload(
++        owner,
++        aptos_stdlib::multisig_account_create_transaction(
++            multisig,
++            bcs::to_bytes(&multisig_payload).unwrap(),
++        )
++    ));
++    // Outer transaction succeeds even if the inner payload aborts.
++    assert_success!(harness.run_multisig(owner, multisig, Some(multisig_payload)));
++}
++
++/// CAND-007 (multisig-payload variant, does not require orderless): after an
++/// existing account is migrated to a 1-of-1 multisig, inner payloads execute as
++/// that account's signer without advancing its sequence number. A
++/// sequence-number proof can therefore be replayed after revoke.
++///
++/// Multisig accounts are long enabled on mainnet; this path does not depend on
++/// `ORDERLESS_TRANSACTIONS`.
++#[test]
++fn multisig_payload_rotation_capability_proof_is_replayable_after_revoke() {
++    let mut harness = MoveHarness::new();
++    let alice = harness.new_account_with_key_pair();
++    let bob = harness.new_account_with_key_pair();
++    let charlie = harness.new_account_at(AccountAddress::from_hex_literal("0x345").unwrap());
++
++    assert_success!(harness.run_transaction_payload(
++        &alice,
++        aptos_stdlib::multisig_account_create_with_existing_account_call(
++            vec![*bob.address()],
++            1,
++            vec![],
++            vec![],
++        )
++    ));
++
++    let tag = account_resource();
++    let alice_seq = harness
++        .read_resource::<AccountResource>(alice.address(), tag.clone())
++        .unwrap()
++        .sequence_number();
++    let proof = RotationCapabilityOfferProofChallengeV2 {
++        account_address: CORE_CODE_ADDRESS,
++        module_name: String::from("account"),
++        struct_name: String::from("RotationCapabilityOfferProofChallengeV2"),
++        chain_id: ChainId::test().id(),
++        sequence_number: alice_seq,
++        source_address: *alice.address(),
++        recipient_address: *charlie.address(),
++    };
++    let proof_signature = alice
++        .privkey
++        .sign_arbitrary_message(&bcs::to_bytes(&proof).unwrap());
++    let offer_inner = EntryFunction::new(
++        ModuleId::new(CORE_CODE_ADDRESS, ident_str!("account").to_owned()),
++        ident_str!("offer_rotation_capability").to_owned(),
++        vec![],
++        vec![
++            bcs::to_bytes(&proof_signature.to_bytes().to_vec()).unwrap(),
++            bcs::to_bytes(&ED25519_SCHEME).unwrap(),
++            bcs::to_bytes(&alice.pubkey.to_bytes()).unwrap(),
++            bcs::to_bytes(charlie.address()).unwrap(),
++        ],
++    );
++
++    execute_as_multisig_inner(&mut harness, &bob, *alice.address(), offer_inner.clone());
++    let resource = harness
++        .read_resource::<AccountResource>(alice.address(), tag.clone())
++        .unwrap();
++    assert_eq!(
++        resource.sequence_number(),
++        alice_seq,
++        "inner payload must not increment the proof-bearing account's sequence number"
++    );
++    assert_eq!(
++        resource.rotation_capability_offer().unwrap(),
++        *charlie.address()
++    );
++
++    execute_as_multisig_inner(
++        &mut harness,
++        &bob,
++        *alice.address(),
++        payload_entry_function(aptos_stdlib::account_revoke_any_rotation_capability()),
++    );
++    let resource = harness
++        .read_resource::<AccountResource>(alice.address(), tag.clone())
++        .unwrap();
++    assert_eq!(resource.sequence_number(), alice_seq);
++    assert!(resource.rotation_capability_offer().is_none());
++
++    execute_as_multisig_inner(&mut harness, &bob, *alice.address(), offer_inner);
++    let resource = harness
++        .read_resource::<AccountResource>(alice.address(), tag)
++        .unwrap();
++    assert_eq!(resource.sequence_number(), alice_seq);
++    assert_eq!(
++        resource.rotation_capability_offer().unwrap(),
++        *charlie.address(),
++        "the same seq-number proof was accepted again after revoke"
++    );
++}
