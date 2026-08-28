@@ -49,3 +49,47 @@ Same test, before adding poison: `verify_multi_signatures(&ledger_info, &honest_
 
 - Full `aptos-consensus` `buffer_item` injection test (heavier compile). Injection is from source: Executed/Signed arms compare `commit_info` only; Ordered-stage `create_signature_aggregator` already requires full LedgerInfo equality.
 - End-to-end multi-validator commit of the invalid certificate through `commit_ledger`.
+
+---
+
+# Evidence — CAND-007
+
+## Command
+
+```
+cd /tmp/aptos-mainnet   # e9051e97994eb73b18c185268953efa68586f9fa
+# git apply /workspace/security-research/poc/orderless_signer_capability_replay.patch
+cargo test -p e2e-move-tests --lib replayable_after_revoke -- --nocapture
+```
+
+## Result (vulnerable polarity, 2026-08-28)
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 16s
+     Running unittests src/lib.rs (target/debug/deps/e2e_move_tests-fa377203ea47e56a)
+
+running 3 tests
+test tests::offer_signer_capability::sequenced_signer_capability_proof_is_not_replayable_after_revoke ... ok
+test tests::offer_signer_capability::orderless_signer_capability_proof_is_replayable_after_revoke ... ok
+test tests::offer_signer_capability::multisig_payload_rotation_capability_proof_is_replayable_after_revoke ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 352 filtered out; finished in 9.09s
+```
+
+## Negative control
+
+`sequenced_signer_capability_proof_is_not_replayable_after_revoke`: a sequenced offer consumes sequence number 0; the same signed proof then Move-aborts and the offer is not restored.
+
+## What the tests show
+
+1. Orderless offer → revoke → same proof accepted again. Alice's sequence number stays 0. Requires `ORDERLESS_TRANSACTIONS` + `TRANSACTION_PAYLOAD_V2`.
+2. Sequenced path consumes the nonce (negative control).
+3. Multisig inner payload (does not require orderless): after `create_with_existing_account_call` with Bob as 1-of-1 owner, Bob executes `offer_rotation_capability` as inner payload; Alice's seq does not change; after revoke, the same signed proof reinstalls the offer.
+
+## Duplicate
+
+Public `main` PR #20070 (`cc09f4c5f6`, 2026-08-04). Abort codes on `main`: `ESEQ_NUM_PROOF_REPLAYABLE_CONTEXT` = `0x3_0000 + 31` (account), `+ 26` (multisig_account).
+
+## Environment note
+
+`sudo apt-get install -y libstdc++-14-dev` was required so clang++ (GCC 14 selected) could find C++ headers for RocksDB.

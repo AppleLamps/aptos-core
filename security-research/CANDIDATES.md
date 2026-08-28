@@ -85,7 +85,7 @@ Status vocabulary: confirmed | rejected | duplicate | out of scope | unresolved.
 
 ## CAND-007 — Sequence-number proofs remain replayable in orderless txns and multisig inner payloads
 
-- **Status:** PoC written; compile/run in progress on mainnet commit. **Likely duplicate** of public `main` PR #20070 — do not submit as-is unless a variant that PR missed is proven.
+- **Status:** confirmed (PoC passes on mainnet commit, 2026-08-28); **duplicate** of public `main` PR #20070 — do not submit as-is
 - **Files:** `aptos-move/framework/aptos-framework/sources/account/account.move` (`offer_signer_capability`, `offer_rotation_capability`, `rotate_authentication_key`, `rotate_authentication_key_with_rotation_capability`, `upsert_ed25519_backup_key_on_keyless_account`); `aptos-move/framework/aptos-framework/sources/multisig_account.move` (`create_with_existing_account`, `create_with_existing_account_and_revoke_auth_key`). No `assert_seq_num_proof_replay_protected` on this commit. `transaction_context::is_orderless_txn` / `is_multisig_payload_txn` do not exist here.
 - **Reachability:**
   - Multisig accounts: enabled on mainnet for years (`MULTISIG_ACCOUNTS`). Inner payload execution does not increment the proof-bearing account's sequence number. This path does **not** require orderless.
@@ -108,16 +108,52 @@ Status vocabulary: confirmed | rejected | duplicate | out of scope | unresolved.
   - `sequenced_signer_capability_proof_is_not_replayable_after_revoke` (negative control)
   - `multisig_payload_rotation_capability_proof_is_replayable_after_revoke`
 - **Duplicate analysis:** `[framework] Reject seq-number proofs in orderless and inner-multisig contexts` (#20070 / `cc09f4c5f6`) merged to `main`, **not** present on in-scope `mainnet` or `aptos-release-v1.48`. Functions guarded on `main` match the list above. No missed function found on this pass (`upsert_ed25519_backup_key_and_encrypt_dk` calls the guarded `upsert_ed25519_backup_key_on_keyless_account`).
-- **Next:** finish e2e run; hunt a variant #20070 did not close; do not recommend the $100 fee for this candidate as-is.
+- **Observed result:** all three e2e tests `ok` in 9.09s (`replayable_after_revoke` filter). Orderless replay restores the offer; sequenced negative control aborts and does not restore; multisig inner-payload replay restores the rotation-capability offer.
+- **Next:** hunt a variant #20070 did not close (no missed `signature_verify_strict_t` proof in in-scope framework modules found). Do not recommend the $100 fee for this candidate as-is.
+
+---
+
+## CAND-008 — Dispatchable FA hook type-check only at registration
+
+- **Status:** rejected (interpreter re-checks at dispatch)
+- **Files:** `aptos-move/framework/natives/src/function_info.rs` (`native_check_dispatch_type_compatibility_impl`); `third_party/move/move-vm/runtime/src/interpreter.rs` (`NativeResult::CallFunction`); `runtime_type_checks.rs` (`CallType::NativeDynamicDispatch`)
+- **Reachability:** AIP-73 dispatchable FA is enabled on mainnet.
+- **Invariant:** a dispatched hook must match the native wrapper's parameter/return types, be public, non-native, and in a different module.
+- **Why rejected:** registration checks types once, but `CallFunction` re-checks `ty_param_abilities`, `return_tys`, `param_tys[..len-1]`, public/non-native/non-same-module at call time. A post-registration signature change aborts the dispatch (`RUNTIME_DISPATCH_ERROR`), it does not type-confuse. Body changes of a registered hook are the metadata owner's privilege.
+- **Next:** none on this path unless a CallFunction path skips the re-check.
+
+---
+
+## CAND-009 — SipHash nonce bucketing is nondeterministic
+
+- **Status:** rejected
+- **Files:** `aptos-move/framework/natives/src/hash.rs` (`SipHasher::new()`); `nonce_validation.move`
+- **Why rejected:** `siphasher::sip::SipHasher::new()` uses fixed zero keys. Bucket assignment is deterministic across validators. SipHash is only a bucket index; uniqueness is the `(address, nonce)` maps.
+
+---
+
+## CAND-010 — `from_bytes` forges a signer
+
+- **Status:** rejected
+- **Files:** `aptos-move/framework/natives/src/util.rs`; `move-vm/types/src/values/values_impl.rs` `L::Signer` deserialize
+- **Why rejected:** `with_legacy_signer()` **errors** on signer deserialize (`Cannot deserialize signer into value`). `from_bcs::from_bytes` is `native friend` (only `any` / `copyable_any`). Framework tests expect abort `0x10001`.
+
+---
+
+## CAND-011 — Fee-payer omitted from `contains_duplicate_signers`
+
+- **Status:** rejected pending unauthorized-signer PoC
+- **Files:** `types/src/transaction/mod.rs` (`contains_duplicate_signers`); `aptos-move/aptos-vm/src/transaction_metadata.rs` (`senders()`)
+- **Why rejected on this pass:** `senders()` is sender + secondary signers only. Fee-payer is a prologue/gas signer, not an entry-function signer. Overlap with sender is the sponsored-self path; overlap with a secondary still requires that address to sign the secondary message. No extra Move signer is minted.
 
 ---
 
 ## Active next targets (not yet ticketed)
 
-- Bytecode verifier vs interpreter disagreement on function values / enums (generate bytecode, not source).
-- Dispatchable FA hook registration / type-compatibility native (signature check at register vs call; module upgrade).
-- Encrypted-txn `encryption_epoch` is a hint, not a cryptographic commitment — remaining Retry / epoch-end paths (feature-gated).
-- State-proof / accumulator boundary cases.
-- Named-object seed delimiter injection (`collection::name` vs `collection::name + b"::" + token::name`); `create_named_object` aborts on collision (`EOBJECT_EXISTS`) — griefing, likely Low / known design.
-- Multi-agent / fee-payer authenticator: `contains_duplicate_signers` does not include the fee-payer address.
-- Remaining `create_collection_address` confusion after rename (mint-by-name).
+- Bytecode verifier vs interpreter disagreement on function values / enums (generate bytecode, not source). Existing e2e: `function_values.rs`, `closure_stale_generic_ability.rs`, `enum_variant_tag_serialization.rs`.
+- Encrypted-txn `encryption_epoch` is a hint, not a cryptographic commitment — remaining Retry / epoch-end paths (feature often governance-gated).
+- State-proof / accumulator / waypoint ratchet boundary cases.
+- Named-object seed delimiter injection (`collection::name` vs `collection + b"::" + token::name`); `create_named_object` aborts on collision (`EOBJECT_EXISTS`) — griefing, likely Low / known design.
+- Remaining `create_collection_address` confusion after rename (mint-by-name, by design).
+- JWK / chunky-DKG validator-txn verification (Byzantine validator, in-scope).
+- Unmetered natives adjacent to #20433 (deserialize value-nodes missing; serialize is metered).
